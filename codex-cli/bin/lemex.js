@@ -138,7 +138,7 @@ function isPnpmOwnedLemexInstall(nodeModulesDir) {
   }
 }
 
-function isVitePlusOwnedCodexInstall(packagesDir) {
+function isVitePlusOwnedLemexInstall(packagesDir) {
   if (path.basename(packagesDir) !== "packages") {
     return false;
   }
@@ -171,7 +171,7 @@ function isVitePlusOwnedCodexInstall(packagesDir) {
       }
     }
   } catch {
-    // Missing or unreadable ownership metadata must not prevent Codex starting.
+    // Missing or unreadable ownership metadata must not prevent Lemex starting.
   }
   return false;
 }
@@ -192,7 +192,7 @@ function detectPackageManager() {
       currentDir !== filesystemRoot;
       currentDir = path.dirname(currentDir)
     ) {
-      if (isVitePlusOwnedCodexInstall(currentDir)) {
+      if (isVitePlusOwnedLemexInstall(currentDir)) {
         return "vite-plus";
       }
       if (isPnpmOwnedLemexInstall(path.join(currentDir, "node_modules"))) {
@@ -257,6 +257,9 @@ if (process.platform !== "win32" && typeof process.execve === "function") {
 
 // Older Node versions and Windows need a child process. Spawn asynchronously
 // so Node can forward signals while the native binary is executing.
+// Node keeps its initial environment here. Only hand off pane credentials with execve.
+delete env.OSC7577_TOKEN;
+delete env.PROGRAM_RESUME_TOKEN;
 const child = spawn(binaryPath, process.argv.slice(2), {
   stdio: "inherit",
   env,
@@ -274,6 +277,11 @@ child.on("error", (err) => {
 // Keep forwarding signals until the child exits so a second signal can
 // interrupt a graceful shutdown.
 const forwardSignal = (signal) => {
+  // Windows sends console Ctrl+C to the child too. child.kill("SIGINT")
+  // would force-terminate it even if it handles the console event.
+  if (process.platform === "win32" && signal === "SIGINT") {
+    return;
+  }
   try {
     child.kill(signal);
   } catch {

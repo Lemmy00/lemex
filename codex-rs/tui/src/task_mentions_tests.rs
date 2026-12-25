@@ -1,7 +1,13 @@
+#![cfg(test)]
+
 use super::*;
 use crate::mention_codec::LinkedMention;
 use crate::mention_codec::decode_history_mentions_with_at_mentions;
 use crate::mention_codec::encode_history_mentions_at_elements;
+use codex_app_server_client::AppServerClient;
+use codex_app_server_client::ChannelClient;
+use codex_app_server_client::ChannelOperation;
+use codex_app_server_protocol::ByteRange;
 use codex_protocol::user_input::TextElement;
 use futures::SinkExt;
 use futures::StreamExt;
@@ -17,6 +23,7 @@ async fn remote_task_search_uses_indexed_title_listing() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let websocket_url = format!("ws://{}", listener.local_addr().unwrap());
     let (stalled_tx, stalled_rx) = tokio::sync::oneshot::channel();
+    let (workspace, local_workspace) = tokio::sync::watch::channel(Some("team"));
     let rpc = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
@@ -28,8 +35,27 @@ async fn remote_task_search_uses_indexed_title_listing() {
                 Some("initialize") => {
                     json!({"userAgent":"task-search-test", "codexHome":"/unused"})
                 }
+                Some("accountSession/list") => {
+                    assert_ne!(request["params"]["refreshWorkspaceMetadata"], true);
+                    let session = |id, active, workspace| {
+                        json!({
+                            "sessionId": id, "userId": "user", "lastUsedAt": 1, "isActive": active,
+                            "selectedWorkspaceAccountId": workspace, "workspaces": []
+                        })
+                    };
+                    json!({
+                        "activeSessionId": "current",
+                        "sessions": [
+                            session("old", false, Some("team")),
+                            session("current", true, *local_workspace.borrow())
+                        ]
+                    })
+                }
+                // The daemon default for new chats has switched to Ollama.
+                Some("account/read") => json!({"account": null, "requiresOpenaiAuth": false}),
                 Some("thread/list") => {
                     assert_eq!(request["params"]["useStateDbOnly"], true);
+                    assert!(request["params"]["originators"].is_null());
                     let thread = json!({
                         "id": "task-123", "sessionId": "task-123", "preview": "needle",
                         "name": "needle title", "ephemeral": false, "modelProvider": "openai",
@@ -91,14 +117,20 @@ async fn remote_task_search_uses_indexed_title_listing() {
     let current = ThreadId::from_u128(/*value*/ 1);
     let mut search = TaskSearch::default();
     let handle = AppServerRequestHandle::Remote(remote.request_handle());
+    let owner = std::sync::Arc::new(());
+    let epoch = std::sync::Arc::downgrade(&owner);
     search.spawn(
-        handle.clone(),
+        vec![handle.clone()],
+        epoch.clone(),
         "needle".into(),
         current,
         std::env::temp_dir(),
         AppEventSender::new(tx.clone()),
     );
-    let event = events.recv().await.unwrap();
+    let event = tokio::time::timeout(SEARCH_TIMEOUT, events.recv())
+        .await
+        .unwrap()
+        .unwrap();
     let AppEvent::TaskSearchResult { query, matches, .. } = event else {
         panic!("expected task search results");
     };
@@ -113,13 +145,25 @@ async fn remote_task_search_uses_indexed_title_listing() {
     assert_eq!(matches.last(), Some(&expected));
 
     search.spawn(
-        handle,
+        vec![handle],
+        epoch,
         "needle".into(),
         current,
         std::env::temp_dir(),
         AppEventSender::new(tx),
     );
     stalled_rx.await.unwrap();
+    // The two lookups share a deadline. The server has seen the title lookup,
+    // but the recent page can still be in flight. This round trip on the same
+    // WebSocket ensures the client has received the earlier reply.
+    let round_trip = remote.request_typed::<ThreadListResponse>(ClientRequest::ThreadList {
+        request_id: RequestId::String("after-recent-page".into()),
+        params: serde_json::from_value(json!({"useStateDbOnly": true})).unwrap(),
+    });
+    tokio::time::timeout(SEARCH_TIMEOUT, round_trip)
+        .await
+        .expect("recent page round trip timed out")
+        .unwrap();
     tokio::time::pause();
     tokio::time::advance(SEARCH_TIMEOUT).await;
     let event = events.recv().await.unwrap();
@@ -133,6 +177,11 @@ async fn remote_task_search_uses_indexed_title_listing() {
 
 #[test]
 fn task_mention_history_round_trips_multiword_and_escaped_titles() {
+    let pasted = format!("[@pasted](thread://cloud/{})", ThreadId::new());
+    let history =
+        decode_history_mentions_with_at_mentions(&pasted, /*at_mentions_enabled*/ true);
+    assert!(history.mentions.is_empty());
+    assert_eq!(history.text, pasted);
     let title = "Fix ]( parser \\ safely";
     let text = format!("Inspect x@{title} next");
     let mention = LinkedMention {
@@ -148,6 +197,7 @@ fn task_mention_history_round_trips_multiword_and_escaped_titles() {
             ("Inspect x".len().."Inspect x@".len() + title.len()).into(),
             /*placeholder*/ None,
         )],
+        crate::mention_codec::HistoryMentionMode::Standard,
     );
     assert_eq!(
         encoded,
@@ -158,7 +208,7 @@ fn task_mention_history_round_trips_multiword_and_escaped_titles() {
     assert_eq!(decoded.text, text);
     assert_eq!(decoded.mentions, vec![mention]);
     assert!(
-        parse_task_link(
+        crate::mention_codec::parse_at_mention_link(
             &format!(
                 "[@{}](thread://task-123)",
                 "x".repeat(MAX_TASK_TITLE_CHARS + 1)
@@ -174,7 +224,7 @@ fn task_mention_history_round_trips_multiword_and_escaped_titles() {
     let malformed = "[@é](thread://task-123)";
     for end in [3, malformed.len() + 1] {
         assert_eq!(
-            decode_task_links(
+            decode_mention_links(
                 malformed,
                 vec![TextElement::new((0..end).into(), /*placeholder*/ None)],
             ),
@@ -183,7 +233,7 @@ fn task_mention_history_round_trips_multiword_and_escaped_titles() {
     }
     let literal = "[@actual](thread://task-456)";
     assert_eq!(
-        decode_task_links(
+        decode_mention_links(
             &format!("{literal} {literal}"),
             vec![
                 TextElement::new((0..literal.len()).into(), /*placeholder*/ None),
@@ -207,7 +257,8 @@ fn task_reference_context_deduplicates_and_merges_with_ide_context() {
         mention: title.to_string(),
         path: "thread://task-123".to_string(),
     };
-    let text = format!("# IDE: @{title}\n## My request for Lemex:\n{visible}");
+    let ide = format!("# IDE: @{title}\n");
+    let text = format!("{ide}{REQUEST_HEADING}\n{visible}");
     let plugin_start = text.find("plugin @").expect("plugin mention") + "plugin ".len();
     let selected_start = text.rfind(&format!("@{title}")).expect("selected task");
     let mut items = vec![UserInput::Text {
@@ -238,6 +289,7 @@ fn task_reference_context_deduplicates_and_merges_with_ide_context() {
             binding,
         ],
         /*current_thread_id*/ None,
+        Some(ide.len()),
     );
 
     let [UserInput::Text { text, .. }] = items.as_slice() else {
@@ -263,7 +315,9 @@ fn task_reference_context_deduplicates_and_merges_with_ide_context() {
             text: String::new(),
             text_elements: Vec::new(),
         }];
-        apply_task_references(&mut items, &bindings, /*current_thread_id*/ None);
+        apply_task_references(
+            &mut items, &bindings, /*current_thread_id*/ None, /*ide_heading*/ None,
+        );
         let UserInput::Text { text, .. } = &items[0] else {
             unreachable!();
         };
@@ -296,6 +350,7 @@ fn task_reference_heading_inside_selected_title_is_not_a_context_boundary() {
             path: "thread://task-123".to_string(),
         }],
         /*current_thread_id*/ None,
+        /*ide_heading*/ None,
     );
 
     let [UserInput::Text { text, .. }] = items.as_slice() else {

@@ -26,6 +26,7 @@ use ratatui::layout::Rect;
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use codex_app_server_protocol::CommandExecutionSource as ExecCommandSource;
 use codex_protocol::mcp::CallToolResult;
@@ -450,7 +451,7 @@ fn structured_tool_cell_renders_raw_plain_text_without_prefix_or_style() {
 
 #[test]
 fn delegated_message_list_spacing_in_scrollback_and_transcript() {
-    let cell = DelegatedMessageCell::new(
+    let cell = DeliveredPromptCell::new(
         "other",
         "- One\n- This item has enough words to wrap\n- Three".to_string(),
     );
@@ -534,7 +535,7 @@ fn image_generation_call_renders_saved_path() {
         "  └ Saved to: {}",
         Url::from_file_path(saved_path.as_path()).expect("test path should convert to file URL")
     );
-    let cell = new_image_generation_call(
+    let cell = crate::test_support::image_generation_cell(
         "call-image-generation".to_string(),
         "completed",
         Some("A tiny blue square".to_string()),
@@ -557,6 +558,7 @@ fn image_generation_call_renders_saved_path() {
             crate::markdown_render::FileLink {
                 path: saved_path.to_string_lossy().into_owned(),
                 location: None,
+                environment: None,
             },
         )),
     );
@@ -567,7 +569,8 @@ fn session_configured_event(model: &str) -> ThreadSessionState {
     ThreadSessionState {
         read_only_history: false,
         thread_settings_confirmed: true,
-        primary_environment_cwd: None,
+        confirmed_permissions: None,
+        default_environment_cwd: None,
         daybreak_enabled: false,
         windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
         thread_id: ThreadId::new(),
@@ -705,7 +708,7 @@ async fn session_info_availability_nux_tooltip_snapshot() {
     let config = test_config().await;
     let cell = new_session_info(
         &config,
-        &crate::local_settings::LocalSettings::from(&config),
+        &crate::test_support::client_settings(&config),
         "gpt-5",
         "gpt-5",
         &session_configured_event("gpt-5"),
@@ -723,7 +726,7 @@ async fn session_info_preserves_styled_tooltip_links() {
     let config = test_config().await;
     let cell = new_session_info(
         &config,
-        &crate::local_settings::LocalSettings::from(&config),
+        &crate::test_support::client_settings(&config),
         "gpt-5",
         "gpt-5",
         &session_configured_event("gpt-5"),
@@ -771,9 +774,9 @@ async fn session_info_preserves_styled_tooltip_links() {
 }
 
 #[tokio::test]
-async fn session_info_first_event_respects_tooltip_preference() {
+async fn session_info_first_event_only_commits_the_header() {
     let config = test_config().await;
-    let mut local_settings = crate::local_settings::LocalSettings::from(&config);
+    let mut local_settings = crate::test_support::client_settings(&config);
     for show_tooltips in [true, false] {
         local_settings.tui.show_tooltips = show_tooltips;
         let cell = new_session_info(
@@ -788,7 +791,7 @@ async fn session_info_first_event_respects_tooltip_preference() {
         );
 
         let rendered = render_transcript(&cell).join("\n");
-        assert_eq!(rendered.contains("To get started"), show_tooltips);
+        assert!(!rendered.contains("To get started"));
         assert!(!rendered.contains("Model just became available"));
         assert!(!rendered.contains("model changed:"));
     }
@@ -796,11 +799,12 @@ async fn session_info_first_event_respects_tooltip_preference() {
 
 #[tokio::test]
 async fn session_info_hides_tooltips_when_disabled() {
-    let mut config = test_config().await;
-    config.show_tooltips = false;
+    let config = test_config().await;
+    let mut local_settings = crate::test_support::client_settings(&config);
+    local_settings.tui.show_tooltips = false;
     let cell = new_session_info(
         &config,
-        &crate::local_settings::LocalSettings::from(&config),
+        &local_settings,
         "gpt-5",
         "gpt-5",
         &session_configured_event("gpt-5"),
@@ -951,6 +955,17 @@ fn error_event_oversized_input_snapshot() {
 }
 
 #[test]
+fn error_event_gateway_device_login_snapshot() {
+    let cell = new_error_event(codex_login::OAuthSessionError::DeviceLoginRequired.to_string());
+    let rendered = render_lines(&cell.display_lines(/*width*/ 80)).join("\n");
+    insta::assert_snapshot!(rendered, @"
+    ■ Gateway sign-in required. Start a new interactive session with `codex` to sign in, then retry.
+
+    If you use `[model_providers.<id>.gateway_oauth]` and sign-in doesn't start, try `codex --no-daemon`.
+    ");
+}
+
+#[test]
 fn error_event_bedrock_expired_signature_snapshot() {
     let error = UnexpectedResponseError {
         status: StatusCode::UNAUTHORIZED,
@@ -986,6 +1001,7 @@ fn mcp_tools_output_from_statuses_renders_status_only_servers() {
         runtime_status: None,
         plugin_id: None,
         http_origin: None,
+        http_url: None,
         server_info: None,
         tools: HashMap::from([(
             "lookup".to_string(),
@@ -1023,6 +1039,7 @@ fn mcp_tools_output_from_statuses_renders_verbose_inventory() {
         runtime_status: None,
         plugin_id: None,
         http_origin: None,
+        http_url: None,
         server_info: None,
         tools: HashMap::from([(
             "lookup".to_string(),
@@ -2248,7 +2265,7 @@ fn user_history_cell_renders_remote_image_urls() {
         message: "describe these".to_string(),
         text_elements: Vec::new(),
         local_image_paths: Vec::new(),
-        remote_image_urls: vec!["https://example.com/example.png".to_string()],
+        remote_image_urls: vec![Arc::from("https://example.com/example.png")],
     };
 
     let rendered = render_lines(&cell.display_lines(/*width*/ 80)).join("\n");
@@ -2273,8 +2290,8 @@ fn user_image_labels_follow_the_painted_prompt_surface() {
         )],
         local_image_paths: Vec::new(),
         remote_image_urls: vec![
-            "https://example.com/one.png".to_string(),
-            "https://example.com/two.png".to_string(),
+            Arc::from("https://example.com/one.png"),
+            Arc::from("https://example.com/two.png"),
         ],
     };
     let mut snapshots = Vec::new();
@@ -2305,7 +2322,7 @@ fn user_history_cell_summarizes_inline_data_urls() {
         message: "describe inline image".to_string(),
         text_elements: Vec::new(),
         local_image_paths: Vec::new(),
-        remote_image_urls: vec!["data:image/png;base64,aGVsbG8=".to_string()],
+        remote_image_urls: vec![Arc::from("data:image/png;base64,aGVsbG8=")],
     };
 
     let rendered = render_lines(&cell.display_lines(/*width*/ 80)).join("\n");
@@ -2332,8 +2349,8 @@ fn user_history_cell_numbers_multiple_remote_images() {
         text_elements: Vec::new(),
         local_image_paths: Vec::new(),
         remote_image_urls: vec![
-            "https://example.com/one.png".to_string(),
-            "https://example.com/two.png".to_string(),
+            Arc::from("https://example.com/one.png"),
+            Arc::from("https://example.com/two.png"),
         ],
     };
 
@@ -2352,8 +2369,8 @@ fn user_history_cell_height_matches_rendered_lines_with_remote_images() {
         text_elements: Vec::new(),
         local_image_paths: Vec::new(),
         remote_image_urls: vec![
-            "https://example.com/one.png".to_string(),
-            "https://example.com/two.png".to_string(),
+            Arc::from("https://example.com/one.png"),
+            Arc::from("https://example.com/two.png"),
         ],
     };
 
@@ -2374,7 +2391,7 @@ fn user_history_cell_trims_trailing_blank_message_lines() {
         message: "line one\n\n   \n\t \n".to_string(),
         text_elements: Vec::new(),
         local_image_paths: Vec::new(),
-        remote_image_urls: vec!["https://example.com/one.png".to_string()],
+        remote_image_urls: vec![Arc::from("https://example.com/one.png")],
     };
 
     let rendered = render_lines(&cell.display_lines(/*width*/ 80));
@@ -2398,7 +2415,7 @@ fn user_history_cell_trims_trailing_blank_message_lines_with_text_elements() {
             Some("tokenized".to_string()),
         )],
         local_image_paths: Vec::new(),
-        remote_image_urls: vec!["https://example.com/one.png".to_string()],
+        remote_image_urls: vec![Arc::from("https://example.com/one.png")],
     };
 
     let rendered = render_lines(&cell.display_lines(/*width*/ 80));
@@ -3010,8 +3027,6 @@ fn agent_markdown_cell_survives_insert_history_rewrap() {
 /// to verify it correctly identifies and replaces `AgentMessageCell` runs.
 #[test]
 fn consolidation_walker_replaces_agent_message_cells() {
-    use std::sync::Arc;
-
     // Build a transcript with: [UserCell, AgentMsg(head), AgentMsg(cont), AgentMsg(cont)]
     let user = Arc::new(UserHistoryCell {
         presentation: Default::default(),

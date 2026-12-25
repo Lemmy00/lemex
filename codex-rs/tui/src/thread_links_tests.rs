@@ -9,8 +9,15 @@ fn only_exact_thread_links_are_navigable() {
         thread_id(&format!("codex://threads/{ID}")),
         ThreadId::from_string(ID).ok()
     );
+    assert_eq!(
+        thread_id(&format!("lemex://threads/{ID}")),
+        ThreadId::from_string(ID).ok()
+    );
     for destination in [
         format!("https://threads/{ID}"),
+        format!("lemex://threads/{ID}/extra"),
+        format!("lemex://threads/{ID}?other=1"),
+        format!("lemex://threads/{ID}#fragment"),
         format!("codex://threads/{ID}/extra"),
         format!("codex://threads/{ID}?other=1"),
         format!("codex://threads/{ID}#fragment"),

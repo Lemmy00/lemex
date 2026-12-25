@@ -4,7 +4,9 @@
 use codex_protocol::ThreadId;
 
 pub(crate) fn thread_id(destination: &str) -> Option<ThreadId> {
-    let id = destination.strip_prefix("codex://threads/")?;
+    let id = destination
+        .strip_prefix("lemex://threads/")
+        .or_else(|| destination.strip_prefix("codex://threads/"))?;
     let thread_id = ThreadId::from_string(id).ok()?;
     (thread_id.to_string() == id).then_some(thread_id)
 }

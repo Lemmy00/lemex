@@ -1,5 +1,6 @@
 //! Verifies partial settlement output survives waits on both host transports.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -71,12 +72,14 @@ async fn assert_partial_results(provider: &dyn CodeModeSessionProvider) {
         let started = session
             .execute(ExecuteRequest {
                 tool_call_id: "settled".to_string(),
+                namespace_instructions: HashMap::new(),
                 enabled_tools: vec![ToolDefinition {
                     name: "slow".to_string(),
                     tool_name: ToolName::plain("slow"),
                     description: String::new(),
                     kind: CodeModeToolKind::Function,
                     input_schema: None,
+                    signature: None,
                     input_schema_max_bytes: None,
                     output_schema: None,
                 }],

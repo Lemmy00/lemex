@@ -21,6 +21,7 @@ use codex_core_plugins::RemotePluginInstallRequest;
 use codex_core_plugins::allowed_configured_marketplace_names;
 use codex_core_plugins::installed_marketplaces::marketplace_install_root;
 use codex_core_plugins::installed_marketplaces::resolve_configured_marketplace_root;
+use codex_core_plugins::is_openai_curated_marketplace_name;
 use codex_core_plugins::marketplace::MarketplaceListError;
 use codex_core_plugins::marketplace::MarketplacePluginAuthPolicy;
 use codex_core_plugins::marketplace::MarketplacePluginInstallPolicy;
@@ -32,6 +33,7 @@ use codex_core_plugins::remote::RemoteMarketplace;
 use codex_core_plugins::remote::RemoteMarketplaceSource;
 use codex_core_plugins::remote::RemotePluginCatalogCacheMode;
 use codex_core_plugins::remote::RemotePluginSummary;
+use codex_core_plugins::remote_bundle::with_archive_verification_telemetry;
 use codex_login::AuthManager;
 use codex_login::CodexAuth;
 use codex_plugin::PluginId;
@@ -45,6 +47,10 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use tracing::Dispatch;
+use tracing_subscriber::Layer;
+use tracing_subscriber::filter::filter_fn;
+use tracing_subscriber::layer::SubscriberExt;
 
 use crate::cloud_config;
 use crate::marketplace_cmd::MarketplaceCli;
@@ -152,6 +158,7 @@ pub async fn run_plugin_add(overrides: &CliConfigOverrides, args: AddPluginArgs)
         let mut listing = fetch_remote_marketplaces(
             &context,
             Some(&selection.marketplace_name),
+            RemoteMarketplaceSource::Global,
             RemotePluginCatalogCacheMode::PreferFreshCache,
         )
         .await?;
@@ -166,25 +173,41 @@ pub async fn run_plugin_add(overrides: &CliConfigOverrides, args: AddPluginArgs)
             listing = fetch_remote_marketplaces(
                 &context,
                 Some(&selection.marketplace_name),
+                RemoteMarketplaceSource::Global,
                 RemotePluginCatalogCacheMode::ForceRefetch,
             )
             .await?;
         }
         let plugin = resolve_remote_plugin(listing.marketplaces, &selection)?;
-        context
-            .manager
-            .install_remote_plugin(
-                &context.plugins_input,
-                context.auth.as_ref(),
-                RemotePluginInstallRequest {
-                    marketplace_name: selection.marketplace_name,
-                    remote_plugin_id: plugin.remote_plugin_id,
-                    install_attempt_id: None,
-                },
-                /*on_effective_plugins_changed*/ None,
+        let install = context.manager.install_remote_plugin(
+            &context.plugins_input,
+            context.auth.as_ref(),
+            RemotePluginInstallRequest {
+                marketplace_name: selection.marketplace_name,
+                remote_plugin_id: plugin.remote_plugin_id,
+                install_attempt_id: None,
+            },
+            /*on_effective_plugins_changed*/ None,
+        );
+        with_archive_verification_telemetry(install, |event_names| {
+            let provider = codex_core::otel_init::build_provider(
+                &context.config,
+                env!("CARGO_PKG_VERSION"),
+                /*service_name_override*/ None,
+                /*default_analytics_enabled*/ false,
             )
-            .await?
-            .installed
+            .ok()
+            .flatten()?;
+            let dispatch = provider.logger_layer().map(|logger| {
+                let logger = logger.with_filter(filter_fn(move |metadata| {
+                    event_names.contains(&metadata.name())
+                }));
+                Dispatch::new(tracing_subscriber::registry().with(logger))
+            });
+            Some((provider, dispatch))
+        })
+        .await?
+        .installed
     } else {
         let marketplace = find_marketplace_for_plugin(
             &context.manager,
@@ -246,9 +269,23 @@ impl JsonPluginAddOutput {
 
 pub async fn run_plugin_list(overrides: &CliConfigOverrides, args: ListPluginsArgs) -> Result<()> {
     let context = load_plugin_command_context(overrides, args.marketplace_name.as_deref()).await?;
+    // An unqualified list falls back to local curated installs if the global catalog fails.
+    let needs_curated_fallback = args.marketplace_name.is_none()
+        && context.plugins_input.plugins.plugins.keys().any(|key| {
+            PluginId::parse(key)
+                .is_ok_and(|id| is_openai_curated_marketplace_name(&id.marketplace_name))
+        });
+    let source = if args.json {
+        RemoteMarketplaceSource::GlobalInventory {
+            include_directory: args.available || needs_curated_fallback,
+        }
+    } else {
+        RemoteMarketplaceSource::Global
+    };
     let remote_listing = fetch_remote_marketplaces(
         &context,
         args.marketplace_name.as_deref(),
+        source,
         RemotePluginCatalogCacheMode::PreferFreshCache,
     )
     .await?;
@@ -763,6 +800,8 @@ struct PluginCommandContext {
     plugins_input: PluginsConfigInput,
     manager: Arc<PluginsManager>,
     auth: Option<CodexAuth>,
+    // Keep the shared CLI dispatcher's stack frame small enough for interactive commands.
+    config: Box<Config>,
 }
 
 async fn load_plugin_command_context(
@@ -802,6 +841,7 @@ async fn plugin_command_context_from_config(
         plugins_input,
         manager,
         auth,
+        config: Box::new(config),
     })
 }
 
@@ -864,6 +904,7 @@ struct RemoteMarketplaceListing {
 async fn fetch_remote_marketplaces(
     context: &PluginCommandContext,
     marketplace_name: Option<&str>,
+    source: RemoteMarketplaceSource,
     cache_mode: RemotePluginCatalogCacheMode,
 ) -> Result<RemoteMarketplaceListing> {
     if marketplace_name.is_some_and(|name| name != REMOTE_GLOBAL_MARKETPLACE_NAME) {
@@ -888,7 +929,7 @@ async fn fetch_remote_marketplaces(
         remote::fetch_remote_marketplaces(
             &service,
             auth,
-            &[RemoteMarketplaceSource::Global],
+            &[source],
             /*catalog_cache_root*/ Some(context.codex_home.as_path()),
             cache_mode,
         )

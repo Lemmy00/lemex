@@ -261,6 +261,12 @@ impl ThreadScopedOutgoingMessageSender {
         self.outgoing.send_server_notification(notification).await;
     }
 
+    pub(crate) async fn withdraw_prompt(&self, request_id: &RequestId) {
+        self.outgoing.take_request_callback(request_id).await;
+        // A racing permission reply can have taken the callback without recording
+        // a decision. The analytics reducer closes a review only once.
+    }
+
     pub(crate) async fn resolve_server_request(&self, request_id: RequestId) {
         self.outgoing.cancel_request(&request_id).await;
         self.send_server_notification(ServerNotification::ServerRequestResolved(
@@ -684,7 +690,7 @@ impl OutgoingMessageSender {
                 if entry.verification_owner.is_none()
                     && let Ok(response) = entry.request.response_from_result(result.clone())
                 {
-                    tracing::info!("<- response: {response:?}");
+                    tracing::info!("<- response for {id:?}");
                 }
                 if entry.callback.send(Ok(result)).is_err() {
                     warn!("could not notify callback for {id:?}: receiver dropped");
@@ -908,6 +914,14 @@ impl OutgoingMessageSender {
         target: NotificationTarget,
         notification: ServerNotification,
     ) -> bool {
+        self.try_send_optional_notification(target, timestamped_server_notification(notification))
+    }
+
+    fn try_send_optional_notification(
+        &self,
+        target: NotificationTarget,
+        message: OutgoingMessage,
+    ) -> bool {
         let permit = match self.sender.try_reserve() {
             Ok(permit) => permit,
             Err(error) => {
@@ -921,7 +935,6 @@ impl OutgoingMessageSender {
         if matches!(target, NotificationTarget::Connection(_)) && self.sender.capacity() == 0 {
             return false;
         }
-        let message = timestamped_server_notification(notification);
         permit.send(match target {
             NotificationTarget::Broadcast => OutgoingEnvelope::Broadcast { message },
             NotificationTarget::Connection(connection_id) => OutgoingEnvelope::ToConnection {
@@ -942,6 +955,7 @@ impl OutgoingMessageSender {
             targeted_connections = connection_ids.len(),
             "app-server event: {notification}"
         );
+        let optional_progress = matches!(notification, ServerNotification::McpToolCallProgress(_));
         let outgoing_message = timestamped_server_notification(notification);
         if connection_ids.is_empty() {
             if let Err(err) = self
@@ -957,6 +971,13 @@ impl OutgoingMessageSender {
         }
         let messages = std::iter::repeat_n(outgoing_message, connection_ids.len());
         for (connection_id, message) in connection_ids.iter().zip(messages) {
+            if optional_progress {
+                self.try_send_optional_notification(
+                    NotificationTarget::Connection(*connection_id),
+                    message,
+                );
+                continue;
+            }
             if let Err(err) = self
                 .sender
                 .send(OutgoingEnvelope::ToConnection {
@@ -1125,6 +1146,7 @@ mod tests {
     use codex_app_server_protocol::DynamicToolCallParams;
     use codex_app_server_protocol::FileChangeRequestApprovalParams;
     use codex_app_server_protocol::GuardianWarningNotification;
+    use codex_app_server_protocol::McpToolCallProgressNotification;
     use codex_app_server_protocol::ModelRerouteReason;
     use codex_app_server_protocol::ModelReroutedNotification;
     use codex_app_server_protocol::ModelVerification;
@@ -1606,6 +1628,41 @@ mod tests {
             }
             other => panic!("expected targeted error envelope, got: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn thread_mcp_progress_leaves_room_for_required_messages() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let outgoing = Arc::new(OutgoingMessageSender::new(
+            tx,
+            AnalyticsEventsClient::disabled(),
+        ));
+        let thread_id = ThreadId::new();
+        for targets in [vec![], vec![ConnectionId(1), ConnectionId(2)]] {
+            let thread =
+                ThreadScopedOutgoingMessageSender::new(outgoing.clone(), targets, thread_id);
+            for message in ["Queued", "Scanning"] {
+                thread
+                    .send_server_notification(ServerNotification::McpToolCallProgress(
+                        McpToolCallProgressNotification {
+                            thread_id: thread_id.to_string(),
+                            turn_id: "turn".into(),
+                            item_id: "item".into(),
+                            message: message.into(),
+                        },
+                    ))
+                    .now_or_never()
+                    .expect("progress should never wait on the shared queue");
+            }
+        }
+        assert_eq!(rx.capacity(), 1);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(OutgoingEnvelope::ToConnection {
+                connection_id: ConnectionId(1),
+                ..
+            })
+        ));
     }
 
     /// Empty target lists broadcast; explicit targets preserve order, payload, and one timestamp.

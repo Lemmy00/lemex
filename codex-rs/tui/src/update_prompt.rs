@@ -7,12 +7,14 @@ use crate::bottom_pane::picker_option_list;
 use crate::bottom_pane::render_menu_surface;
 use crate::key_hint;
 #[cfg(not(debug_assertions))]
-use crate::legacy_core::config::Config;
+use crate::local_settings::LocalSettings;
 use crate::render::Insets;
 use crate::render::renderable::FlexRenderable;
 use crate::render::renderable::Renderable;
 use crate::render::renderable::RenderableExt as _;
 use crate::render::renderable::RenderableItem;
+#[cfg(not(debug_assertions))]
+use crate::terminal_program_status::StartupDialog;
 use crate::tui::FrameRequester;
 #[cfg(not(debug_assertions))]
 use crate::tui::Tui;
@@ -50,9 +52,10 @@ pub(crate) enum UpdatePromptOutcome {
 #[cfg(not(debug_assertions))]
 pub(crate) async fn run_update_prompt_if_needed(
     tui: &mut Tui,
-    config: &Config,
+    config: &LocalSettings,
+    policy: &codex_http_client::NetworkPolicy,
 ) -> Result<UpdatePromptOutcome> {
-    let Some(latest_version) = updates::get_upgrade_version_for_popup(config) else {
+    let Some(latest_version) = updates::get_upgrade_version_for_popup(config, policy) else {
         return Ok(UpdatePromptOutcome::Continue);
     };
     let Some(update_action) = crate::update_action::get_update_action() else {
@@ -66,14 +69,16 @@ pub(crate) async fn run_update_prompt_if_needed(
     })?;
 
     tui.discard_pending_input_before_interactive_screen()?;
-    let events = tui.event_stream();
-    tokio::pin!(events);
+    let mut events = tui.input_stream();
 
     while !screen.is_done() {
+        events.dialog_status.set(Some(StartupDialog::Update));
         if let Some(event) = events.next().await {
             tui.screen_size_for_event(&event)?;
             match event {
-                TuiEvent::Key(key_event) => screen.handle_key(key_event),
+                TuiEvent::Key(key_event) => screen.handle_key(
+                    crate::key_hint::base_layout_shortcut(key_event).unwrap_or(key_event),
+                ),
                 TuiEvent::Paste(_) | TuiEvent::FocusLost | TuiEvent::Mouse(_) => {}
                 TuiEvent::Draw | TuiEvent::Resume | TuiEvent::Resize(_) | TuiEvent::FocusGained => {
                     tui.draw(u16::MAX, |frame| {
@@ -86,6 +91,7 @@ pub(crate) async fn run_update_prompt_if_needed(
         }
     }
 
+    drop(events);
     match screen.selection() {
         Some(UpdateSelection::UpdateNow) => {
             tui.terminal.clear()?;
@@ -93,7 +99,9 @@ pub(crate) async fn run_update_prompt_if_needed(
         }
         Some(UpdateSelection::NotNow) | None => Ok(UpdatePromptOutcome::Continue),
         Some(UpdateSelection::DontRemind) => {
-            if let Err(err) = updates::dismiss_version(config, screen.latest_version()).await {
+            if let Err(err) =
+                updates::dismiss_version(&config.codex_home, screen.latest_version()).await
+            {
                 tracing::error!("Failed to persist update dismissal: {err}");
             }
             Ok(UpdatePromptOutcome::Continue)

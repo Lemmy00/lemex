@@ -1,5 +1,7 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Weak;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -8,6 +10,7 @@ use super::plugins::ADD_MARKETPLACE_TAB_ID;
 use super::plugins::ALL_PLUGINS_TAB_ID;
 use super::plugins::PLUGINS_SELECTION_VIEW_ID;
 use super::plugins::PluginsCacheState;
+use super::plugins::set_plugin_enabled;
 use crate::app_event::AppEvent;
 use crate::app_event::PluginLocation;
 use crate::app_event::PluginRemoteSectionError;
@@ -54,6 +57,7 @@ use ratatui::prelude::Widget;
 use ratatui::style::Stylize;
 use ratatui::text::Line;
 use ratatui::text::Span;
+use ratatui::text::Text;
 use ratatui::widgets::Paragraph;
 use ratatui::widgets::Wrap;
 use unicode_width::UnicodeWidthStr;
@@ -710,6 +714,13 @@ impl ChatWidget {
         active_tab_id: Option<String>,
         initial_selected_idx: Option<usize>,
     ) -> SelectionViewParams {
+        // Reopens and remote catalog updates rebuild this list from the confirmed cache.
+        let mut response = Cow::Borrowed(response);
+        for choice in self.pending_plugin_choices.iter().filter_map(Weak::upgrade) {
+            if choice.cwd == self.config.cwd.as_path() {
+                set_plugin_enabled(response.to_mut(), &choice.id, choice.enabled);
+            }
+        }
         let marketplaces = &response.marketplaces;
         let preferred_local_sources = preferred_local_plugin_sources(marketplaces);
 
@@ -1002,8 +1013,16 @@ impl ChatWidget {
             });
         }
         if let Some(description) = plugin_detail_description(plugin) {
+            // Blank lines must not grow the popup header.
+            let description = Text::from(
+                description
+                    .lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .map(|line| Line::from(line.to_string()))
+                    .collect::<Vec<_>>(),
+            );
             header.push(
-                ratatui::widgets::Paragraph::new(Line::from(description.dim()))
+                ratatui::widgets::Paragraph::new(description.dim())
                     .wrap(ratatui::widgets::Wrap { trim: false }),
             );
         }

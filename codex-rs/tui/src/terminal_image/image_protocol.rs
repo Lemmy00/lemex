@@ -70,6 +70,15 @@ pub fn kitty_transmit_png_with_id(
     placement: KittyPlacement,
 ) -> Result<String> {
     let png = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    kitty_transmit_png_bytes(&png, columns, rows, placement)
+}
+
+pub(crate) fn kitty_transmit_png_bytes(
+    png: &[u8],
+    columns: u16,
+    rows: u16,
+    placement: KittyPlacement,
+) -> Result<String> {
     let payload = general_purpose::STANDARD.encode(png);
     let chunks = payload
         .as_bytes()
@@ -127,7 +136,7 @@ mod tests {
     use crate::terminal_capabilities::images::tests::EnvVarGuard;
 
     #[test]
-    #[serial]
+    #[serial_test::serial]
     fn kitty_png_transmission_encodes_inline_data() {
         let _guard = EnvVarGuard::new("TMUX", /*value*/ None);
         let dir = tempfile::tempdir().unwrap();
@@ -168,7 +177,7 @@ mod tests {
     }
 
     #[test]
-    #[serial]
+    #[serial_test::serial]
     fn tmux_passthrough_wraps_and_escapes_control_sequence() {
         let _guard = EnvVarGuard::new("TMUX", Some("session"));
         assert_eq!(
@@ -178,7 +187,7 @@ mod tests {
     }
 
     #[test]
-    #[serial]
+    #[serial_test::serial]
     fn kitty_file_png_transmission_encodes_local_file_reference() {
         let _guard = EnvVarGuard::new("TMUX", /*value*/ None);
         let dir = tempfile::tempdir().unwrap();

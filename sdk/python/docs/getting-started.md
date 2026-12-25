@@ -1,54 +1,25 @@
 # Getting Started
 
-This guide gets a published OpenAI Codex Python SDK installation running
-with a multi-turn thread.
+This guide uses the Lemex Python SDK from this checkout with a local coding session.
+The `openai_codex` import path remains compatible; `Lemex` is the preferred class alias.
 
 ## 1. Install
 
-Install the SDK:
+Install the CLI and the source SDK:
 
 ```bash
-pip install openai-codex
+npm install -g @lemmy00/lemex
+python -m pip install ./sdk/python
 ```
 
-Requirements:
+Use Python 3.10+ and Lemex 0.1.8 or newer. The SDK uses `lemex` on PATH;
+`CodexConfig.codex_bin` can select an explicit local executable. It does not install a CLI.
 
-- Python `>=3.10`
-- An existing Codex account session, or one of the login flows below
+## 2. Configure your API provider
 
-The SDK installs its matching `openai-codex-cli-bin` runtime dependency
-automatically. Stable SDK releases track the corresponding stable Codex CLI release.
-
-## 2. Authenticate When Needed
-
-Existing Codex authentication is reused automatically. For ChatGPT browser
-login:
-
-```python
-from openai_codex import Codex
-
-with Codex() as codex:
-    login = codex.login_chatgpt()
-    print(login.auth_url)
-    print(login.wait().success)
-```
-
-For device-code login:
-
-```python
-with Codex() as codex:
-    login = codex.login_chatgpt_device_code()
-    print(login.verification_url, login.user_code)
-    print(login.wait().success)
-```
-
-For API-key login:
-
-```python
-with Codex() as codex:
-    codex.login_api_key("sk-...")
-    print(codex.account().account)
-```
+Run `lemex setup` to save your API key and endpoint. RCP uses the bundled model
+shortlist. The SDK reuses this Lemex configuration and saved credentials.
+Use `LEMEX_HOME` to select a separate state directory.
 
 ## 3. Run A Turn
 
@@ -95,7 +66,7 @@ Available presets:
   configured writable roots; this is the normal default for workspace work.
 - `Sandbox.full_access`: run without filesystem access restrictions.
 
-When `sandbox=` is omitted, Codex uses its configured default. A turn override
+When `sandbox=` is omitted, Lemex uses its configured default. A turn override
 also applies to subsequent turns on that thread.
 
 ## 5. Continue A Thread
@@ -166,6 +137,6 @@ source .venv/bin/activate
 
 ## Next Stops
 
-- [API reference](https://github.com/openai/codex/blob/main/sdk/python/docs/api-reference.md)
-- [FAQ](https://github.com/openai/codex/blob/main/sdk/python/docs/faq.md)
-- [Runnable examples](https://github.com/openai/codex/blob/main/sdk/python/examples/README.md)
+- [API reference](https://github.com/Lemmy00/lemex/blob/main/sdk/python/docs/api-reference.md)
+- [FAQ](https://github.com/Lemmy00/lemex/blob/main/sdk/python/docs/faq.md)
+- [Runnable examples](https://github.com/Lemmy00/lemex/blob/main/sdk/python/examples/README.md)

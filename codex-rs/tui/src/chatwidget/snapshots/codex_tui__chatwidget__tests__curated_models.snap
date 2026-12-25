@@ -1,17 +1,17 @@
 ---
 source: tui/src/chatwidget/tests/model_picker_tests.rs
+assertion_line: 35
 expression: popup
 ---
   Your models
   Select a model, then choose its reasoning level.
 
 
-› 1. DeepSeek V4.1 Flash 1017 (current)  Listed · max
-  2. DeepSeek V4.1 Flash                 Listed · high
-  3. Qwen 3.8 Flash Next                 Listed · medium
-  4. Qwen 3.8 27B                        Listed · medium
-  5. GLM 5.3 Flash                       Listed · max
-     Leanstral 2603                      Not listed for this key
-  6. Add model…                          Search and edit your shortlist
+› 1. DeepSeek V4.1 Flash 1214 (current)  Listed · max
+  2. DeepSeek V4.1 Flash 1017            Listed · max
+  3. Kimi K3.1 Pro                       Listed · max
+  4. Qwen 3.8 Flash Next                 Listed · medium
+     Qwen 3.8 27B                        Not listed for this key
+  5. Add model…                          Search and edit your shortlist
 
   enter select · esc back

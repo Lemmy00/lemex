@@ -61,6 +61,7 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 fn absolute_path_string(path: &str) -> String {
@@ -357,6 +358,7 @@ fn thread_resume_response_round_trips_initial_turns_page() {
         }),
         turns_backwards_cursor: Some("turns_head".to_string()),
         items_backwards_cursor: Some("items_head".to_string()),
+        items_revision: Some("items_revision".to_string()),
     };
 
     let value = serde_json::to_value(&response).expect("serialize thread resume response");
@@ -410,15 +412,40 @@ fn thread_resume_response_round_trips_initial_turns_page() {
         value.get("itemsBackwardsCursor"),
         Some(&json!("items_head"))
     );
+    assert_eq!(value.get("itemsRevision"), Some(&json!("items_revision")));
+    let mut legacy = value.clone();
+    legacy
+        .as_object_mut()
+        .expect("serialized resume response")
+        .remove("itemsRevision");
+    assert_eq!(
+        serde_json::from_value::<ThreadResumeResponse>(legacy)
+            .expect("deserialize older resume response")
+            .items_revision,
+        None
+    );
     let decoded = serde_json::from_value::<ThreadResumeResponse>(value)
         .expect("deserialize thread resume response");
     assert_eq!(decoded, response);
 }
 
 #[test]
+fn thread_turns_list_reads_older_response_without_items_revision() {
+    let mut expected = json!({ "data": [], "nextCursor": null, "backwardsCursor": null });
+    let page = serde_json::from_value::<ThreadTurnsListResponse>(expected.clone())
+        .expect("deserialize older turns list response");
+    expected["itemsRevision"] = serde_json::Value::Null;
+    assert_eq!(
+        serde_json::to_value(page).expect("serialize turns list response"),
+        expected
+    );
+}
+
+#[test]
 fn thread_items_list_round_trips() {
     let params = ThreadItemsListParams {
         thread_id: "thr_123".to_string(),
+        defer_images: false,
         turn_id: Some("turn_456".to_string()),
         cursor: Some(ThreadItemsListCursor::Opaque("cursor_1".to_string())),
         limit: Some(50),
@@ -501,6 +528,7 @@ fn thread_items_list_round_trips() {
 
     let params_without_turn = ThreadItemsListParams {
         thread_id: "thr_123".to_string(),
+        defer_images: false,
         turn_id: None,
         cursor: None,
         limit: None,
@@ -2211,12 +2239,14 @@ fn config_requirements_granular_allowed_approval_policy_is_marked_experimental()
     let reason =
         crate::experimental_api::ExperimentalApi::experimental_reason(&ConfigRequirements {
             model_provider: None,
+            allowed_model_providers: None,
             model_providers: None,
             allowed_login_methods: None,
             application: None,
             cli_auth_credentials_store: None,
             chatgpt_base_url: None,
             additional_developer_instructions: None,
+            workspace_announcements: None,
             allowed_approval_policies: Some(vec![AskForApproval::Granular {
                 sandbox_approval: true,
                 rules: true,
@@ -2234,6 +2264,7 @@ fn config_requirements_granular_allowed_approval_policy_is_marked_experimental()
             allow_browser_and_computer_use: None,
             allow_appshots: None,
             allow_remote_control: None,
+            allow_local: true,
             computer_use: None,
             browser_use: None,
             in_app_browser: None,
@@ -2253,6 +2284,21 @@ fn config_requirements_granular_allowed_approval_policy_is_marked_experimental()
         });
 
     assert_eq!(reason, Some("askForApproval.granular"));
+}
+
+#[test]
+fn config_requirements_read_defaults_allow_local_for_older_servers() {
+    let response: ConfigRequirementsReadResponse = serde_json::from_value(json!({
+        "requirements": { "allowRemoteControl": false }
+    }))
+    .expect("older requirements response should deserialize");
+
+    assert!(
+        response
+            .requirements
+            .expect("managed requirements")
+            .allow_local
+    );
 }
 
 #[test]
@@ -2582,9 +2628,9 @@ fn mcp_elicitation_schema_matches_mcp_2025_11_25_primitives() {
                         type_: McpElicitationNumberType::Integer,
                         title: Some("Count".to_string()),
                         description: Some("How many items to create".to_string()),
-                        minimum: Some(1.0),
-                        maximum: Some(5.0),
-                        default: Some(3.0),
+                        minimum: Some(1.into()),
+                        maximum: Some(5.into()),
+                        default: Some(3.into()),
                     }),
                 ),
                 (
@@ -2620,40 +2666,23 @@ fn mcp_elicitation_schema_matches_mcp_2025_11_25_primitives() {
 
 #[test]
 fn mcp_elicitation_preserves_integer_and_number_schema_wire_values() {
-    for (number_type, expected_type, expected_minimum, expected_maximum, expected_default) in [
+    let integers = json!({
+        "type": "integer",
+        "minimum": i64::MIN + 1,
+        "maximum": u64::MAX,
+        "default": 9_007_199_254_740_993_i64,
+    });
+    let numbers = json!({"type": "number", "minimum": 1.0, "maximum": 99.0, "default": 30.0});
+    for (input, expected) in [
+        (integers.clone(), integers),
+        (numbers.clone(), numbers),
         (
-            McpElicitationNumberType::Integer,
-            "integer",
-            json!(1),
-            json!(99),
-            json!(30),
-        ),
-        (
-            McpElicitationNumberType::Number,
-            "number",
-            json!(1.0),
-            json!(99.0),
-            json!(30.0),
+            json!({"type": "integer", "minimum": 1.5, "maximum": 99.0, "default": 30.0}),
+            json!({"type": "integer", "minimum": 1.5, "maximum": 99, "default": 30}),
         ),
     ] {
-        let schema = McpElicitationPrimitiveSchema::Number(McpElicitationNumberSchema {
-            type_: number_type,
-            title: None,
-            description: None,
-            minimum: Some(1.0),
-            maximum: Some(99.0),
-            default: Some(30.0),
-        });
-
-        assert_eq!(
-            serde_json::to_value(schema).expect("numeric elicitation schema must serialize"),
-            json!({
-                "type": expected_type,
-                "minimum": expected_minimum,
-                "maximum": expected_maximum,
-                "default": expected_default,
-            })
-        );
+        let schema: McpElicitationPrimitiveSchema = serde_json::from_value(input).unwrap();
+        assert_eq!(serde_json::to_value(schema).unwrap(), expected);
     }
 }
 
@@ -2718,6 +2747,7 @@ fn mcp_server_status_serializes_absent_server_info_as_null() {
             runtime_status: None,
             plugin_id: None,
             http_origin: None,
+            http_url: None,
             server_info: None,
             tools: HashMap::new(),
             resources: Vec::new(),
@@ -2736,6 +2766,7 @@ fn mcp_server_status_serializes_absent_server_info_as_null() {
                 "runtimeStatus": null,
                 "pluginId": null,
                 "httpOrigin": null,
+                "httpUrl": null,
                 "serverInfo": null,
                 "serverCapabilities": null,
                 "toolListMeta": null,
@@ -2773,6 +2804,7 @@ fn mcp_server_status_accepts_older_inventory_without_runtime_status() {
             runtime_status: None,
             plugin_id: None,
             http_origin: None,
+            http_url: None,
             server_info: None,
             tools: HashMap::new(),
             resources: Vec::new(),
@@ -2857,6 +2889,7 @@ fn mcp_server_status_serializes_absent_server_info_metadata_as_null() {
             runtime_status: None,
             plugin_id: Some("lookup@test".to_string()),
             http_origin: None,
+            http_url: None,
             server_info: Some(McpServerInfo {
                 name: "lookup-server".to_string(),
                 title: None,
@@ -2882,6 +2915,7 @@ fn mcp_server_status_serializes_absent_server_info_metadata_as_null() {
                 "runtimeStatus": null,
                 "pluginId": "lookup@test",
                 "httpOrigin": null,
+                "httpUrl": null,
                 "serverCapabilities": null,
                 "toolListMeta": null,
                 "serverInfo": {
@@ -3313,6 +3347,29 @@ fn prompt_wellbeing_results_round_trip_with_or_without_display() {
 }
 
 #[test]
+fn agent_message_without_a_saved_cwd_preserves_its_workspace_roots() {
+    let message: ThreadItemPayload = serde_json::from_value(json!({
+        "type": "agentMessage", "id": "previous", "text": "Older reply",
+        "fileEnvironment": {"environmentId": "remote", "workspaceRoots": ["/repo"]}
+    }))
+    .unwrap();
+    let ThreadItemPayload::AgentMessage {
+        file_environment, ..
+    } = message
+    else {
+        panic!("expected an assistant message");
+    };
+    assert_eq!(
+        file_environment,
+        Some(MessageFileEnvironment {
+            environment_id: String::from("remote"),
+            cwd: None,
+            workspace_roots: vec![LegacyAppPathString::from_string("/repo")],
+        })
+    );
+}
+
+#[test]
 fn core_turn_item_into_thread_item_converts_supported_variants() {
     let user_item = TurnItem::UserMessage(UserMessageItem {
         id: "user-1".to_string(),
@@ -3324,7 +3381,7 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
             },
             CoreUserInput::Image {
                 image: CoreImageReference::Inline {
-                    image_url: "https://example.com/image.png".to_string(),
+                    image_url: Arc::from("https://example.com/image.png"),
                 },
                 detail: Some(ImageDetail::Original),
             },
@@ -3368,7 +3425,7 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
                 },
                 UserInput::Image {
                     image: ImageReference::Inline {
-                        url: "https://example.com/image.png".to_string(),
+                        url: Arc::from("https://example.com/image.png"),
                     },
                     detail: Some(ImageDetail::Original),
                 },
@@ -3416,6 +3473,9 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
         memory_citation: None,
         delivery: None,
         questions: None,
+        file_environment: None,
+        content_format: None,
+        rendering: None,
     });
 
     let agent_payload = ThreadItemPayload::from(agent_item);
@@ -3435,6 +3495,8 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
+            intelligent_ui: None,
         }
     );
 
@@ -3460,6 +3522,9 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
         }),
         delivery: None,
         questions: None,
+        file_environment: None,
+        content_format: None,
+        rendering: None,
     });
 
     assert_eq!(
@@ -3484,6 +3549,8 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
             }),
             delivery: None,
             questions: None,
+            file_environment: None,
+            intelligent_ui: None,
         }
     );
 
@@ -3500,14 +3567,31 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
             title: "Which?".to_string(),
             options: None,
         }]),
+        file_environment: Some(MessageFileEnvironment {
+            environment_id: String::from("desktop"),
+            cwd: Some(LegacyAppPathString::from_string(r"C:\analysis\data")),
+            workspace_roots: vec![LegacyAppPathString::from_string(r"C:\analysis")],
+        }),
+        content_format: None,
+        rendering: None,
     }));
+    let wire_item = serde_json::to_value(&async_item).unwrap();
     assert_eq!(
-        serde_json::to_value(&async_item).unwrap(),
+        wire_item,
         json!({
             "type": "agentMessage", "id": "async-1", "text": "Which?", "phase": "final_answer",
             "moderation": null,
-            "memoryCitation": null, "delivery": "async", "questions": [{"title": "Which?", "options": null}]
+            "memoryCitation": null, "delivery": "async", "questions": [{"title": "Which?", "options": null}],
+            "fileEnvironment": {
+                "environmentId": "desktop",
+                "cwd": r"C:\analysis\data",
+                "workspaceRoots": [r"C:\analysis"]
+            }
         })
+    );
+    assert_eq!(
+        serde_json::from_value::<ThreadItemPayload>(wire_item).unwrap(),
+        async_item
     );
     let old_item: ThreadItemPayload = serde_json::from_value(json!({
         "type": "agentMessage", "id": "old-1", "text": "An old message"
@@ -3517,6 +3601,7 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
         old_item,
         ThreadItemPayload::AgentMessage {
             questions: None,
+            file_environment: None,
             ..
         }
     ));
@@ -3539,6 +3624,7 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
     let command_item = TurnItem::CommandExecution(CommandExecutionItem {
         model_context: None,
         sandbox_type: None,
+        executor_environment_id: Some("launch-environment".to_string()),
         id: "exec-1".to_string(),
         plugin_id: Some("sample@openai-curated".to_string()),
         script_path: Some("scripts/run.py".to_string()),
@@ -3565,11 +3651,17 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
         duration: Some(Duration::from_millis(5)),
     });
 
+    let wire = serde_json::to_string(&command_item).expect("serialize core command");
+    assert!(!wire.contains("launch-environment"));
+    let command = ThreadItemPayload::from(command_item);
+    let wire = serde_json::to_string(&command).expect("serialize app-server command");
+    assert!(!wire.contains("launch-environment"));
     assert_eq!(
-        ThreadItemPayload::from(command_item),
+        command,
         ThreadItemPayload::CommandExecution {
             model_context: None,
             sandbox_type: None,
+            executor_environment_id: Some("launch-environment".to_string()),
             id: "exec-1".to_string(),
             plugin_id: Some("sample@openai-curated".to_string()),
             script_path: Some("scripts/run.py".to_string()),
@@ -3600,7 +3692,7 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
                 text: "ok".to_string(),
             },
             codex_protocol::dynamic_tools::DynamicToolCallOutputContentItem::InputImage {
-                image_url: "data:image/png;base64,AAA".to_string(),
+                image_url: Arc::from("data:image/png;base64,AAA"),
             },
             codex_protocol::dynamic_tools::DynamicToolCallOutputContentItem::InputAudio {
                 audio_url: "data:audio/wav;base64,YXVkaW8=".to_string(),
@@ -3624,7 +3716,7 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
                     text: "ok".to_string(),
                 },
                 DynamicToolCallOutputContentItem::InputImage {
-                    image_url: "data:image/png;base64,AAA".to_string(),
+                    image_url: Arc::from("data:image/png;base64,AAA"),
                 },
                 DynamicToolCallOutputContentItem::InputAudio {
                     audio_url: "data:audio/wav;base64,YXVkaW8=".to_string(),
@@ -3758,6 +3850,7 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
     );
 
     let image_view_item = TurnItem::ImageView(ImageViewItem {
+        environment_id: None,
         id: "view-image-1".to_string(),
         path: PathUri::from_abs_path(&test_path_buf("/tmp/view-image.png").abs()),
     });
@@ -3765,15 +3858,17 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
     assert_eq!(
         ThreadItemPayload::from(image_view_item),
         ThreadItemPayload::ImageView {
+            path_uri: None,
             id: "view-image-1".to_string(),
             path: LegacyAppPathString::from_abs_path(&test_path_buf("/tmp/view-image.png").abs()),
         }
     );
 
     let file_change_item = TurnItem::FileChange(FileChangeItem {
+        environment_cwd: None,
         id: "patch-1".to_string(),
         changes: [(
-            PathBuf::from("README.md"),
+            "README.md".into(),
             codex_protocol::protocol::FileChange::Add {
                 content: "hello\n".to_string(),
             },
@@ -3791,6 +3886,7 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
         ThreadItemPayload::FileChange {
             id: "patch-1".to_string(),
             changes: vec![FileUpdateChange {
+                path_uri: None,
                 path: "README.md".to_string(),
                 kind: PatchChangeKind::Add,
                 diff: "hello\n".to_string(),
@@ -3989,7 +4085,7 @@ fn user_input_image_references_round_trip_with_stable_wire_shapes() {
         (
             UserInput::Image {
                 image: ImageReference::Inline {
-                    url: "data:image/png;base64,AAA".to_string(),
+                    url: Arc::from("data:image/png;base64,AAA"),
                 },
                 detail: Some(ImageDetail::High),
             },
@@ -4051,14 +4147,14 @@ fn user_input_into_core_preserves_media_fields() {
     assert_eq!(
         UserInput::Image {
             image: ImageReference::Inline {
-                url: "https://example.com/image.png".to_string(),
+                url: Arc::from("https://example.com/image.png"),
             },
             detail: Some(ImageDetail::Original),
         }
         .into_core(),
         CoreUserInput::Image {
             image: CoreImageReference::Inline {
-                image_url: "https://example.com/image.png".to_string(),
+                image_url: Arc::from("https://example.com/image.png"),
             },
             detail: Some(ImageDetail::Original),
         }
@@ -4788,6 +4884,7 @@ fn plugin_share_list_response_serializes_share_items() {
                     ),
                     version: None,
                     local_version: None,
+                    installed_path: None,
                     name: "gmail".to_string(),
                     share_context: None,
                     source: PluginSource::Remote,
@@ -4815,6 +4912,7 @@ fn plugin_share_list_response_serializes_share_items() {
                     "remotePluginId": "plugins~Plugin_00000000000000000000000000000000",
                     "version": null,
                     "localVersion": null,
+                    "installedPath": null,
                     "name": "gmail",
                     "shareContext": null,
                     "source": { "type": "remote" },
@@ -4854,6 +4952,7 @@ fn plugin_summary_defaults_missing_availability_to_available() {
     assert_eq!(summary.availability, PluginAvailability::Available);
     assert_eq!(summary.installed_at, None);
     assert_eq!(summary.local_version, None);
+    assert_eq!(summary.installed_path, None);
     assert_eq!(summary.share_context, None);
     assert_eq!(summary.must_show_installation_interstitial, None);
     assert_eq!(summary.disabled_reason, None);
@@ -4861,16 +4960,17 @@ fn plugin_summary_defaults_missing_availability_to_available() {
 }
 
 #[test]
-fn plugin_summary_round_trips_plan_eligibility_metadata() {
+fn plugin_summary_round_trips_server_paths_and_plan_eligibility_metadata() {
     let value = json!({
         "id": "gmail@openai-curated-remote",
         "remotePluginId": "plugins~Plugin_00000000000000000000000000000000",
         "version": null,
-        "localVersion": null,
+        "localVersion": "1.0.0",
+        "installedPath": r"C:\plugins\gmail\1.0.0",
         "name": "gmail",
         "shareContext": null,
         "source": { "type": "remote" },
-        "installed": false,
+        "installed": true,
         "installedAt": null,
         "enabled": false,
         "installPolicy": "NOT_AVAILABLE",
@@ -5047,6 +5147,10 @@ fn core_error_info_converts_to_camel_case() {
         (
             CoreCodexErrorInfo::OrganizationSpendLimitExceeded,
             json!("organizationSpendLimitExceeded"),
+        ),
+        (
+            CoreCodexErrorInfo::GatewaySpendLimitExceeded,
+            json!("gatewaySpendLimitExceeded"),
         ),
         (
             CoreCodexErrorInfo::UsageLimitExceeded,
@@ -5255,7 +5359,7 @@ fn dynamic_tool_response_serializes_text_image_and_audio_content_items() {
                 text: "dynamic-ok".to_string(),
             },
             DynamicToolCallOutputContentItem::InputImage {
-                image_url: "data:image/png;base64,AAA".to_string(),
+                image_url: Arc::from("data:image/png;base64,AAA"),
             },
             DynamicToolCallOutputContentItem::InputAudio {
                 audio_url: "data:audio/wav;base64,YXVkaW8=".to_string(),
@@ -5635,6 +5739,42 @@ fn thread_settings_update_params_preserve_explicit_null_service_tier() {
     let serialized_without_override =
         serde_json::to_value(&without_override).expect("params should serialize");
     assert_eq!(serialized_without_override.get("serviceTier"), None);
+}
+
+#[test]
+fn thread_start_disables_implicit_project_trust_only_when_requested() {
+    for input in [json!({}), json!({ "disableImplicitProjectTrust": false })] {
+        let params: ThreadStartParams = serde_json::from_value(input).unwrap();
+        assert_eq!(params, ThreadStartParams::default());
+        assert_eq!(
+            crate::experimental_api::ExperimentalApi::experimental_reason(&params),
+            None
+        );
+        assert!(
+            serde_json::to_value(params)
+                .unwrap()
+                .get("disableImplicitProjectTrust")
+                .is_none()
+        );
+    }
+
+    let params: ThreadStartParams = serde_json::from_value(json!({
+        "disableImplicitProjectTrust": true,
+        "sessionStartSource": "clear",
+    }))
+    .unwrap();
+    assert_eq!(
+        params,
+        ThreadStartParams {
+            disable_implicit_project_trust: true,
+            session_start_source: Some(ThreadStartSource::Clear),
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        crate::experimental_api::ExperimentalApi::experimental_reason(&params),
+        Some("thread/start.disableImplicitProjectTrust")
+    );
 }
 
 #[test]

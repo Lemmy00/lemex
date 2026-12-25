@@ -30,7 +30,7 @@ cd lemex
 
 See the [source installation guide](docs/install.md#source-build-requirements) for platform prerequisites and build options. Rust is installed automatically if needed.
 
-Fresh installations use RCP's `deepseek-ai/DeepSeek-V4.1-Flash-1017` with `max` reasoning, a 240k-token context, and compaction at 220k. The bundled catalog includes DeepSeek V4.1, Qwen 3.8, GLM 5.3 Flash, and Leanstral; see [available models and reasoning efforts](docs/config.md#model-catalog-and-tools).
+Fresh installations use RCP's `deepseek-ai/DeepSeek-V4.1-Flash-1214` with `max` reasoning, a 240k-token context, and compaction at 220k. The bundled catalog includes DeepSeek V4.1 Flash 1214 and 1017, Kimi K3.1 Pro, and Qwen 3.8; see [available models and reasoning efforts](docs/config.md#model-catalog-and-tools).
 
 For automatic task delegation, select **Ultra** under `/model → your model → More reasoning…`.
 This uses Lemex's native agent orchestration and the provider's supported reasoning effort.
@@ -62,7 +62,7 @@ Interactive chats receive titles that identify the task and its specific subject
 
 Lemex discovers model candidates using your provider's API key. Reasoning choices follow the provider's advertised settings or verified RCP profiles; when unknown, Lemex uses the provider default.
 
-The `/model` picker shows your shortlist and availability. RCP starts with six curated models; custom providers start with the configured default. To customize it:
+The `/model` picker shows your shortlist and availability. RCP starts with five curated models; custom providers start with the configured default. To customize it:
 
 1. Open `/model` and choose **Add model…**.
 2. Search by name or ID and select results to add or remove them without switching models.

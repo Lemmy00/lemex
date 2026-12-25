@@ -77,7 +77,7 @@ pub(crate) fn tool() -> Tool {
     });
     Tool::new(
         NAME,
-        "Show a workspace file in the calling thread's Lemex sidebar. Use when showing a document, source location, or image would help the user. The request may queue until the thread is visible. This only opens the UI. Use file tools to inspect the content.",
+        "Show a file in the calling thread's Lemex sidebar. Use when showing a document, source location, or image would help the user. The request may queue until the thread is visible. Remote or oversized files require the user to open the tab manually. This only opens the UI. Use file tools to inspect the content.",
         Arc::new(schema),
     )
 }
@@ -100,7 +100,11 @@ pub(crate) async fn execute(
             None,
         )
     })?;
-    if path.is_empty() || path.len() > 4096 || path.chars().any(char::is_control) {
+    if path.is_empty()
+        || path.ends_with('/')
+        || path.len() > 4096
+        || path.chars().any(char::is_control)
+    {
         return Err(McpError::invalid_params("Invalid file path", None));
     }
     let pending = pending_slots.try_acquire_owned().map_err(|_| {
@@ -113,8 +117,7 @@ pub(crate) async fn execute(
         .map_err(|_| McpError::invalid_params("File preview is unavailable for this path", None))?;
     let location = line.map(|line| SourceLocation::single(line.get(), /*column*/ None));
     events
-        .app_event_tx
-        .send(AppEvent::OpenModelSidebarDocument {
+        .try_send_scoped(AppEvent::OpenModelSidebarDocument {
             backend,
             thread_id,
             document: DocumentRequest {
@@ -124,7 +127,7 @@ pub(crate) async fn execute(
                 _pending: pending,
             },
         })
-        .map_err(|_| McpError::internal_error("The TUI is no longer accepting requests", None))?;
+        .ok_or_else(|| McpError::internal_error("The TUI is no longer accepting requests", None))?;
     Ok(CallToolResult::structured(json!({
         "status": "queued",
         "threadId": thread_id,

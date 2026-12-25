@@ -117,6 +117,9 @@ pub enum GuardianReviewedAction {
 #[derive(Debug)]
 pub struct GuardianReviewDiagnostics {
     pub guardian_context_mode: Option<&'static str>,
+    /// Local completion of the final accepted assessment, before feedback and cleanup.
+    pub verdict_validated_at: Option<std::time::Instant>,
+    pub guardian_response_id: Option<String>,
     pub decision: GuardianReviewDecision,
     pub terminal_status: GuardianReviewTerminalStatus,
     pub failure_reason: Option<GuardianReviewFailureReason>,
@@ -144,6 +147,8 @@ impl GuardianReviewDiagnostics {
     pub fn without_session() -> Self {
         Self {
             guardian_context_mode: None,
+            verdict_validated_at: None,
+            guardian_response_id: None,
             decision: GuardianReviewDecision::Denied,
             terminal_status: GuardianReviewTerminalStatus::FailedClosed,
             failure_reason: None,

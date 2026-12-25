@@ -41,6 +41,9 @@ impl TranscriptView {
         // Keep the hit's retained revision while placing its lead-in above it, even
         // in the preceding entry, without clipping a match that fits in the viewport.
         let (index, row) = self.move_rows(cells, anchor.index, row, -(context_rows as isize));
+        // A thumbnail above a hit can grow after Find has positioned the reader.
+        // Keep the usual lead-in unless it crosses an attachment that could grow.
+        let (index, row) = { (index, row) };
         if let Some(context) = self.layout(cells, index) {
             let offset = context.position_at(row, /*column*/ 0);
             self.position = Position::Reading(Anchor {

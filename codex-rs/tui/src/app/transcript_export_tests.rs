@@ -17,6 +17,41 @@ use codex_app_server_protocol::TurnItemsView;
 use codex_app_server_protocol::TurnStatus;
 use codex_app_server_protocol::UserInput;
 
+#[tokio::test]
+async fn live_export_captures_streamed_markdown_once_without_ending_the_stream() {
+    use crate::app_event::AppEvent;
+    use crate::chatwidget::tests::helpers::handle_agent_message_delta;
+    use crate::chatwidget::tests::helpers::make_chatwidget_manual_with_sender;
+    use crate::history_cell::AgentMessageCell;
+    use crate::history_cell::new_user_prompt;
+
+    let (mut chat, _tx, mut rx, _ops) = make_chatwidget_manual_with_sender().await;
+    handle_agent_message_delta(&mut chat, "First **line**\nsecond");
+    chat.on_commit_tick();
+    let mut cells: Vec<Arc<dyn HistoryCell>> = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|event| match event {
+            AppEvent::InsertHistoryCell(cell) => Some(Arc::from(cell)),
+            _ => None,
+        })
+        .collect();
+    assert!(cells[0].as_any().is::<AgentMessageCell>());
+    cells.push(Arc::new(PlainHistoryCell::new(vec!["notice".into()])));
+    let steer = new_user_prompt("steer".into(), vec![], vec![], vec![]);
+    cells.push(Arc::new(steer));
+    let snapshot = chat.live_export_snapshot(&cells);
+    handle_agent_message_delta(&mut chat, " line");
+    let expected = "# Codex conversation\n\n## Assistant\n\nFirst **line**\nsecond";
+    let tail = "\n\n## Activity\n\n    notice\n\n## User\n\nsteer\n";
+    assert_eq!(
+        render_markdown_transcript(&snapshot).unwrap(),
+        format!("{expected}{tail}")
+    );
+    assert_eq!(
+        render_markdown_transcript(&chat.live_export_snapshot(&cells)).unwrap(),
+        format!("{expected} line{tail}")
+    );
+}
+
 #[test]
 fn markdown_transcript_preserves_messages_and_formats_activity() {
     assert!(render_markdown_transcript(&[]).is_err());
@@ -84,6 +119,7 @@ fn transcript_export_excludes_hidden_review_prompts_and_nested_duplicates() {
     let duplicate_two = user("duplicate-two", "duplicate review prompt");
     let turn = |id: &str, items: Vec<ThreadItemPayload>, status| Turn {
         id: id.to_string(),
+        client_turn_id: None,
         root_turn_id: None,
         items: items.into_iter().map(ThreadItem::untimed).collect(),
         items_view: TurnItemsView::Full,
@@ -178,21 +214,33 @@ fn persisted_transcript_includes_file_and_mcp_details() {
 }
 
 #[test]
-fn transcript_file_resolves_relative_paths_and_refuses_to_overwrite() {
+fn transcript_file_requires_explicit_replacement_of_the_resolved_path() {
     let directory = tempfile::tempdir().expect("temporary directory");
-    let path = write_transcript(
+    let result = write_transcript(
         directory.path(),
         "conversation.md".as_ref(),
         "# First export\n",
     )
     .expect("write first export");
 
-    assert_eq!(path, directory.path().join("conversation.md"));
-    assert!(write_transcript(directory.path(), &path, "# Second export\n").is_err());
+    let path = directory.path().join("conversation.md");
+    assert_eq!(result, super::SaveOutcome::Saved(path.clone()));
+    let conflict = super::ExportConflict::new(&path).unwrap();
+    assert_eq!(
+        write_transcript(
+            directory.path(),
+            "conversation.md".as_ref(),
+            "# Second export\n",
+        ),
+        Ok(super::SaveOutcome::AlreadyExists(conflict.clone())),
+    );
     assert_eq!(
         std::fs::read_to_string(&path).expect("read"),
         "# First export\n"
     );
+
+    conflict.replace("# Second export\n").unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "# Second export\n");
 
     let directory_name = directory.path().file_name().expect("directory name");
     let requested = std::path::Path::new("~")
@@ -201,6 +249,28 @@ fn transcript_file_resolves_relative_paths_and_refuses_to_overwrite() {
     let error = write_transcript(directory.path(), &requested, "# Export\n")
         .expect_err("missing home-relative parent directory");
     assert!(error.contains(&dirs::home_dir().expect("home").display().to_string()));
+}
+
+#[cfg(unix)]
+#[test]
+fn replacement_rejects_a_redirected_directory_or_changed_file() {
+    let root = tempfile::tempdir().unwrap();
+    let parent = root.path().join("exports");
+    std::fs::create_dir(&parent).unwrap();
+    let path = parent.join("notes.md");
+    std::fs::write(&path, "original").unwrap();
+    let conflict = super::ExportConflict::new(&path).unwrap();
+    std::fs::rename(&path, parent.join("original.md")).unwrap();
+    std::fs::write(&path, "different file").unwrap();
+    assert!(conflict.replace("refresh").is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "different file");
+
+    let conflict = super::ExportConflict::new(&path).unwrap();
+    std::fs::rename(&parent, root.path().join("moved")).unwrap();
+    std::fs::write(root.path().join("notes.md"), "outside").unwrap();
+    std::os::unix::fs::symlink(root.path(), &parent).unwrap();
+    assert!(conflict.replace("refresh").is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "outside");
 }
 
 #[test]

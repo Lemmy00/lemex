@@ -7,6 +7,7 @@ use super::local_links::is_local_path_like_link;
 use crate::assistant_directives::AssistantDirective;
 use crate::assistant_directives::QuoteEscaping;
 use crate::assistant_directives::parse_assistant_directive_with_budget;
+use crate::terminal_hyperlinks::web_destination;
 use itertools::Either;
 use pulldown_cmark::Event;
 use pulldown_cmark::LinkType;
@@ -63,25 +64,9 @@ impl<'a> InlineDirectives<'a> {
             return prepared;
         }
 
-        let parser = Parser::new_ext(input, options);
-        let mut literal_ranges: Vec<_> = parser
-            .reference_definitions()
-            .iter()
-            .map(|(_, definition)| definition.span.clone())
-            .collect();
-        literal_ranges.extend(parser.into_offset_iter().filter_map(|(event, range)| {
-            matches!(
-                event,
-                Event::Code(_)
-                    | Event::Html(_)
-                    | Event::InlineHtml(_)
-                    | Event::Start(Tag::CodeBlock(_) | Tag::Link { .. } | Tag::Image { .. })
-            )
-            .then_some(range)
-        }));
-        // Reference definitions arrive separately; visit all literal ranges in source order.
-        literal_ranges.sort_unstable_by_key(|range| range.start);
-        let mut literal_ranges = literal_ranges.into_iter().peekable();
+        let mut literal_ranges = super::literal_ranges(input, options, |_, _| {})
+            .into_iter()
+            .peekable();
 
         let mut directive_end = 0;
         // Share separate preferred/fallback allowances across offsets, so fallback retries
@@ -216,23 +201,28 @@ impl<'a> InlineDirectives<'a> {
                     continue;
                 }
                 let path = directive.attributes["path"].as_ref();
-                let destination = if is_local_path_like_link(path) {
-                    path.to_string()
+                let destination = if let Some(destination) = web_destination(path) {
+                    destination
                 } else {
-                    cwd.map_or_else(
-                        || format!("./{path}"),
-                        |cwd| cwd.join(path).to_string_lossy().into_owned(),
-                    )
+                    let destination = if is_local_path_like_link(path) {
+                        path.to_string()
+                    } else {
+                        cwd.map_or_else(
+                            || format!("./{path}"),
+                            |cwd| cwd.join(path).to_string_lossy().into_owned(),
+                        )
+                    };
+                    // Local citation paths are literal; the link renderer decodes destinations.
+                    let mut destination = destination
+                        .replace('%', "%25")
+                        .replace('#', "%23")
+                        .replace('?', "%3F");
+                    if let Some(suffix) = extract_colon_location_suffix(&destination) {
+                        let suffix_start = destination.len() - suffix.len();
+                        destination.replace_range(suffix_start.., &suffix.replace(':', "%3A"));
+                    }
+                    destination
                 };
-                // Citation paths are literal; the existing link renderer decodes destinations.
-                let mut destination = destination
-                    .replace('%', "%25")
-                    .replace('#', "%23")
-                    .replace('?', "%3F");
-                if let Some(suffix) = extract_colon_location_suffix(&destination) {
-                    let suffix_start = destination.len() - suffix.len();
-                    destination.replace_range(suffix_start.., &suffix.replace(':', "%3A"));
-                }
                 // Citations have no author-provided label; render the formatted destination alone.
                 events.extend([
                     (

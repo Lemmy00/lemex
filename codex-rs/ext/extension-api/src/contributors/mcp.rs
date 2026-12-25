@@ -2,9 +2,11 @@ use codex_config::McpServerConfig;
 use codex_core_plugin_common::PluginIdentity;
 use codex_exec_server_protocol::ExecutorCapabilityDiscoverySnapshot;
 use codex_exec_server_protocol::ExecutorCapabilityDiscoveryV2Snapshot;
+use codex_file_system::SelectedRootFileSystemLookup;
 use codex_protocol::capabilities::SelectedCapabilityRoot;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::TurnEnvironmentSelection;
+use std::collections::HashMap;
 
 use crate::ExtensionData;
 use crate::ExtensionDataInit;
@@ -30,10 +32,11 @@ pub struct McpServerContributionContext<'a, C> {
     session_source: Option<&'a SessionSource>,
     /// Effective request originator for the active thread, when resolution is thread-scoped.
     originator: Option<&'a str>,
-    /// All selected environments captured for this projection, in priority order.
+    /// All selected environments captured for this projection.
     selected_environments: Option<&'a [TurnEnvironmentSelection]>,
     /// Selected roots resolved against ready environments for this exact step.
     ready_selected_capability_roots: Option<&'a [SelectedCapabilityRoot]>,
+    selected_root_file_systems: Option<SelectedRootFileSystemLookup<'a>>,
     /// Executor-materialized capability files shared by all consumers in this exact step.
     executor_capability_discovery: Option<&'a ExecutorCapabilityDiscoverySnapshot>,
     /// V2 inventories supplied by the host for this contribution.
@@ -61,6 +64,7 @@ impl<'a, C> McpServerContributionContext<'a, C> {
             originator: None,
             selected_environments: None,
             ready_selected_capability_roots: None,
+            selected_root_file_systems: None,
             executor_capability_discovery: None,
             executor_capability_discovery_v2: None,
         }
@@ -101,6 +105,7 @@ impl<'a, C> McpServerContributionContext<'a, C> {
             originator: Some(originator),
             selected_environments: None,
             ready_selected_capability_roots: Some(ready_selected_capability_roots),
+            selected_root_file_systems: None,
             executor_capability_discovery,
             executor_capability_discovery_v2,
         }
@@ -119,8 +124,7 @@ impl<'a, C> McpServerContributionContext<'a, C> {
 
     /// Attaches the same environment snapshot used to project MCP authority.
     ///
-    /// Preserve pending and failed selections: an unavailable primary executor
-    /// must not silently select a different ready executor for hosted tools.
+    /// Include pending and failed executors when checking whether a default exists.
     pub fn with_selected_environments(
         mut self,
         environments: &'a [TurnEnvironmentSelection],
@@ -182,6 +186,20 @@ impl<'a, C> McpServerContributionContext<'a, C> {
         self.ready_selected_capability_roots
     }
 
+    /// Supplies filesystem access from the same selection as the ready roots.
+    pub fn with_selected_root_file_systems(
+        mut self,
+        lookup: SelectedRootFileSystemLookup<'a>,
+    ) -> Self {
+        self.selected_root_file_systems = Some(lookup);
+        self
+    }
+
+    /// When supplied, this lookup is authoritative. A missing root is unavailable.
+    pub fn selected_root_file_systems(&self) -> Option<SelectedRootFileSystemLookup<'a>> {
+        self.selected_root_file_systems
+    }
+
     /// `Some` selects V2, including an empty inventory list; `None` selects legacy discovery.
     pub fn executor_capability_discovery_v2(
         &self,
@@ -199,6 +217,8 @@ impl<'a, C> McpServerContributionContext<'a, C> {
 #[derive(Clone, Debug, Default)]
 pub struct SelectedPluginSnapshot {
     pub plugins: Vec<SelectedPluginIdentity>,
+    /// Presentation metadata keyed by the remote ID of each selected hosted plugin.
+    pub hosted_plugin_display_names: HashMap<String, String>,
     /// Selected plugin roots suppressed by the effective plugin feature policy.
     pub disabled_plugin_roots: Vec<String>,
     pub disabled_plugin_ids: Vec<String>,
@@ -246,30 +266,21 @@ pub struct SelectedPluginContribution {
 /// One extension-owned overlay for the runtime MCP server configuration.
 #[derive(Clone, Debug)]
 pub enum McpServerContribution {
-    /// Adds or replaces a named MCP server.
+    /// Registers an ordinary extension server. Runtime settings apply only if it wins.
     Set {
         name: String,
         config: Box<McpServerConfig>,
-    },
-    /// Adds an ordinary extension-owned server with its own HTTP protocol mode.
-    /// The mode applies only if this registration wins server resolution; it
-    /// does not grant controller-owned Apps cache or environment authority.
-    SetWithProtocolMode {
-        name: String,
-        config: Box<McpServerConfig>,
-        protocol_mode: crate::McpProtocolMode,
-    },
-    /// Adds an HTTP server whose auth provider runs in process on the Core host.
-    SetWithAuthProvider {
-        name: String,
-        config: Box<McpServerConfig>,
-        auth_provider: crate::McpRequestAuthProvider,
+        protocol_mode: Option<crate::McpProtocolMode>,
+        auth_provider: Option<crate::McpRequestAuthProvider>,
+        request_hook: Option<crate::McpRequestHookProvider>,
     },
     /// Registers the controller-owned Apps server under its reserved name.
     HostedApps {
         config: Box<McpServerConfig>,
         /// Overrides the HTTP protocol mode, or uses the hosted Apps default when absent.
         protocol_mode: Option<crate::McpProtocolMode>,
+        request_hook: Option<crate::McpRequestHookProvider>,
+        auth_provider: Option<crate::McpRequestAuthProvider>,
     },
     /// Attributes Apps connectors to an account-hosted plugin. Plugins from executor folders must
     /// use `McpServerContributor::selected_plugins`, even if they only provide Apps connectors.
@@ -280,4 +291,17 @@ pub enum McpServerContribution {
     },
     /// Removes a named MCP server.
     Remove { name: String },
+}
+
+impl McpServerContribution {
+    /// Register a server without overriding its protocol or request authentication.
+    pub fn set(name: String, config: Box<McpServerConfig>) -> Self {
+        Self::Set {
+            name,
+            config,
+            protocol_mode: None,
+            auth_provider: None,
+            request_hook: None,
+        }
+    }
 }

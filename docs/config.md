@@ -18,17 +18,17 @@ Custom providers read the environment variable named by their `env_key` setting.
 
 The bundled configuration selects the RCP provider, loads `models.json`, uses a 240,000-token context window with compaction at 220,000 tokens, shows raw reasoning, and disables automatic daemon startup. It includes the requested trusted project paths and marks screen-reader detection complete. Edit `config.toml` to adapt these defaults:
 
-| Setting                          | Purpose                                                                      |
-| -------------------------------- | ---------------------------------------------------------------------------- |
-| `model`                          | Default model ID. Choose one available from your provider and catalog.       |
-| `model_provider`                 | Provider selected from `model_providers` or the built-in providers.          |
-| `model_catalog_json`             | Model catalog path, relative to the configuration file or absolute.          |
-| `model_picker_models`            | Saved model IDs in `/model`; RCP defaults to the six bundled curated models. |
-| `model_context_window`           | Context window to use, within the model's supported limit.                   |
-| `model_auto_compact_token_limit` | Token threshold for automatic context compaction.                            |
-| `model_reasoning_effort`         | Optional reasoning effort. Leave unset to follow the model's default.       |
-| `show_raw_agent_reasoning`       | Show provider reasoning; defaults to `true` even when omitted.               |
-| `mcp_servers`                    | MCP servers that provide additional tools.                                   |
+| Setting                          | Purpose                                                                       |
+| -------------------------------- | ----------------------------------------------------------------------------- |
+| `model`                          | Default model ID. Choose one available from your provider and catalog.        |
+| `model_provider`                 | Provider selected from `model_providers` or the built-in providers.           |
+| `model_catalog_json`             | Model catalog path, relative to the configuration file or absolute.           |
+| `model_picker_models`            | Saved model IDs in `/model`; RCP defaults to the five bundled curated models. |
+| `model_context_window`           | Context window to use, within the model's supported limit.                    |
+| `model_auto_compact_token_limit` | Token threshold for automatic context compaction.                             |
+| `model_reasoning_effort`         | Optional reasoning effort. Leave unset to follow the model's default.         |
+| `show_raw_agent_reasoning`       | Show provider reasoning; defaults to `true` even when omitted.                |
+| `mcp_servers`                    | MCP servers that provide additional tools.                                    |
 
 Keep top-level settings above any `[table]` headers. Restart Lemex after editing configuration files. Use `/model` to select a model interactively or override settings for one launch:
 
@@ -37,7 +37,7 @@ lemex -m "<model-id>"
 lemex -c show_raw_agent_reasoning=false
 ```
 
-The default is `deepseek-ai/DeepSeek-V4.1-Flash-1017` with `max` reasoning.
+The default is `deepseek-ai/DeepSeek-V4.1-Flash-1214` with `max` reasoning.
 You can also choose a specific supported effort for one launch.
 
 ```sh
@@ -99,7 +99,7 @@ catalog. An optional local `models.json` supplies offline metadata; its entries
 can specify names, context limits, reasoning levels, and capabilities. Lemex
 limits `model_context_window` to an advertised `max_context_window`.
 
-Use `lemex models` for the saved list and current availability. `lemex models --all` browses everything available to your key, and `lemex models --search QUERY` searches names and IDs. Add an entry with `lemex models add MODEL_ID`, or choose **Add model…** in `/model` to search and add interactively. The default saved list contains only the six curated models below; `lemex models reset` restores it. The bundled catalog supplies verified reasoning profiles and an offline fallback.
+Use `lemex models` for the saved list and current availability. `lemex models --all` browses everything available to your key, and `lemex models --search QUERY` searches names and IDs. Add an entry with `lemex models add MODEL_ID`, or choose **Add model…** in `/model` to search and add interactively. The default saved list contains only the five curated models below; `lemex models reset` restores it. The bundled catalog supplies verified reasoning profiles and an offline fallback.
 
 `lemex models shortlist` edits the shortlist interactively. Pass model IDs to
 replace it in one step (`lemex models shortlist MODEL_A MODEL_B`), or use
@@ -132,40 +132,26 @@ For deployments without known effort levels, Lemex leaves the effort to the
 provider. A generic reasoning capability flag only indicates that the model can
 reason.
 
-The bundled RCP catalog was checked on 2026-10-18:
+The bundled RCP shortlist contains five models. Live availability is checked against
+your key; unavailable saved entries remain visible in `/model`.
 
 | Model ID                               | Reasoning efforts                     | Catalog default |
 | -------------------------------------- | ------------------------------------- | --------------- |
+| `deepseek-ai/DeepSeek-V4.1-Flash-1214` | `none`, `low`, `high`, `xhigh`, `max` | `max`           |
 | `deepseek-ai/DeepSeek-V4.1-Flash-1017` | `none`, `low`, `high`, `xhigh`, `max` | `max`           |
-| `deepseek-ai/DeepSeek-V4.1-Flash`      | `none`, `low`, `high`, `xhigh`, `max` | `high`          |
+| `moonshotai/Kimi-K3.1-Pro`             | `low`, `high`, `max`                  | `max`           |
 | `Qwen/Qwen3.8-Flash-Next`              | `none`, `low`, `medium`, `xhigh`      | `medium`        |
 | `Qwen/Qwen3.8-27B`                     | `none`, `low`, `medium`, `xhigh`      | `medium`        |
-| `zai-org/GLM-5.3-Flash`                | `low`, `high`, `max`                  | `max`           |
-| `mistralai/Leanstral-2603`             | `none`, `high`                        | `high`          |
 
-`none` disables reasoning where supported. DeepSeek V4.1 rejects `minimal` and
-`medium`; Qwen 3.8 rejects `minimal`, `high`, and `max`.
-[Qwen's template](https://huggingface.co/Qwen/Qwen3.8-27B/blob/main/chat_template.jinja)
-defines its three reasoning levels.
-[GLM's model card](https://huggingface.co/zai-org/GLM-5.3-Flash/blob/main/README.md)
-specifies `low`, `high`, and `max`: other strings silently select `max`, so HTTP
-acceptance alone does not establish a distinct reasoning level.
-[Leanstral's template](https://huggingface.co/mistralai/Leanstral-2603/blob/main/chat_template.jinja)
-permits only `none` and `high`.
+`none` disables reasoning where supported. These are bundled profiles, not a
+promise of current endpoint availability. Live effort metadata takes priority.
+The latest sync validates the catalog and request handling with fixtures; it
+does not perform paid inference against each model.
 
-All listed DeepSeek, Qwen, and GLM effort values were accepted by live RCP
-Responses API probes. Leanstral's values are verified against its official
-template; RCP listed the model but inference still timed out after a five-minute
-attempt, so live Leanstral availability was not confirmed. Qwen 3.8 27B also
-initially timed out, then responded after about three minutes and passed the
-effort checks. The configured DeepSeek 1017 / `max` default passed an ephemeral
-Lemex CLI request.
-
-On RCP, `moonshotai/Kimi-K3.1-Pro` and `moonshotai/Kimi-K3.1-Pro-mxfp4` are
-available through **Add model…**. Both accept `low`, `high`, and `max` via the
-Responses API. Lemex uses `max` as the default, as documented in
-[Moonshot's model card](https://huggingface.co/moonshotai/Kimi-K3.1-Pro#5-model-usage).
-Lemex sends its instructions using Kimi's system message format.
+`moonshotai/Kimi-K3.1-Pro-mxfp4` remains available through **Add model…** when
+listed for your key. Its exact-ID profile also supports `low`, `high`, and `max`,
+with `max` as the default. Lemex sends Kimi instructions using its system message
+format. Other provider models can be added without changing the bundled shortlist.
 
 The bundled RCP provider disables standalone hosted web search. Add MCP servers for web search or other tools with `lemex mcp` and inspect connected tools with `/mcp`. Enable hosted search only if your provider supports it.
 

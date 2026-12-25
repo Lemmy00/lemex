@@ -1,5 +1,6 @@
 use super::*;
 use crate::async_scorer::sampler::INPUT_TOKEN_MARGIN;
+use crate::async_scorer::sampler::RetainedHistory;
 use crate::async_scorer::transcript::CollectedTranscript;
 use crate::async_scorer::transcript::ContextInput;
 use crate::async_scorer::transcript::TranscriptConfig;
@@ -14,6 +15,7 @@ use codex_history::ResponseItemEnvelope;
 use codex_protocol::models::ImageDetail;
 use codex_protocol::models::ImageReference;
 use pretty_assertions::assert_eq;
+use std::sync::Arc;
 
 const INPUT_BUDGET: usize = codex_guardian_context::DEFAULT_MAX_INPUT_TOKENS;
 
@@ -40,6 +42,7 @@ fn collect(
     mode: ContextBudgeting,
 ) -> CollectedTranscript {
     let action = PlannedAction {
+        arguments_truncated: false,
         tool_descriptions: None,
         kind: PlannedActionKind::Command {
             json: r#"{"tool":"read_file","path":"README.md"}"#.to_owned(),
@@ -97,13 +100,13 @@ fn preparation_preserves_committed_prefix_and_selects_only_new_entries_and_image
     native.set_id(Some(ResponseItemId::from_server("amsg_parent".to_owned())));
     let images = [
         ImageReference::Inline {
-            image_url: "data:image/png;base64,Zmlyc3Q=".to_owned(),
+            image_url: Arc::from("data:image/png;base64,Zmlyc3Q="),
         },
         ImageReference::File {
             file_id: "file-screenshot".to_owned(),
         },
         ImageReference::Inline {
-            image_url: "data:image/png;base64,c2Vjb25k".to_owned(),
+            image_url: Arc::from("data:image/png;base64,c2Vjb25k"),
         },
     ]
     .map(|image| ContentItem::InputImage {
@@ -159,7 +162,10 @@ fn preparation_preserves_committed_prefix_and_selects_only_new_entries_and_image
             .unwrap();
     committed.push(output.into());
     state.complete_review(first.cursor);
-    state.commit_snapshot(committed.clone());
+    state.commit_snapshot(RetainedHistory {
+        items: committed.clone(),
+        reported_tokens: None,
+    });
     history
         .items
         .push(responses::user_message_item("Inspect LICENSE next."));
@@ -256,6 +262,11 @@ fn rejected_preparation_preserves_committed_history_and_cursor(mode: ContextBudg
     let mut committed = first.input;
     committed.push(responses::user_message_item(&"output ".repeat(/*n*/ 400)).into());
     state.complete_review(first.cursor);
+    // Even a small reported prefix cannot bypass the hard input budget.
+    let committed = RetainedHistory {
+        items: committed,
+        reported_tokens: Some(1),
+    };
     state.commit_snapshot(committed.clone());
     assert!(
         config
@@ -299,7 +310,10 @@ fn elastic_fits_ids_without_resetting_committed_history() {
         .prepare_retained(&collect(&history, &[], mode), &mut state, INPUT_BUDGET)
         .unwrap();
     state.complete_review(first.cursor);
-    state.commit_snapshot(first.input.clone());
+    state.commit_snapshot(RetainedHistory {
+        items: first.input.clone(),
+        reported_tokens: None,
+    });
     history
         .items
         .push(responses::user_message_item("Inspect LICENSE next."));
@@ -309,7 +323,7 @@ fn elastic_fits_ids_without_resetting_committed_history() {
         .extend((0..16).map(|index| native_message(&format!("instruction-{index}"))));
     let image = ContentItem::InputImage {
         image: ImageReference::Inline {
-            image_url: "data:image/png;base64,b3B0aW9uYWw=".to_owned(),
+            image_url: "data:image/png;base64,b3B0aW9uYWw=".into(),
         },
         detail: None,
     };
@@ -325,6 +339,11 @@ fn elastic_fits_ids_without_resetting_committed_history() {
     let bounded = config
         .prepare_retained(&evidence, &mut state, maximum + INPUT_TOKEN_MARGIN)
         .expect("allocate evidence with room for IDs");
+    // Both candidates fit the growth allowance, even when the image is omitted.
+    let limit = first.input_tokens;
+    let reported = Some(limit);
+    assert!(full.fits_reset_limit(limit, reported, reported));
+    assert!(bounded.fits_reset_limit(limit, reported, reported));
     assert_eq!(&bounded.input[..first.input.len()], first.input);
     assert!(bounded.input_tokens <= maximum);
     assert!(bounded.input.iter().all(|item| item.id().is_some()));
@@ -355,7 +374,7 @@ fn complete_budget_counts_setup_checkpoint_images_and_trusted_evidence(mode: Con
     });
     let images = [ContentItem::InputImage {
         image: ImageReference::Inline {
-            image_url: "data:image/png;base64,aGVsbG8=".to_owned(),
+            image_url: Arc::from("data:image/png;base64,aGVsbG8="),
         },
         detail: None,
     }];

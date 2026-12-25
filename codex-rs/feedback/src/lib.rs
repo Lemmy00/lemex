@@ -47,9 +47,19 @@ pub const DOCTOR_REPORT_ATTACHMENT_FILENAME: &str = "codex-doctor-report.json";
 pub const CODEX_APPS_TOOLS_CACHE_ATTACHMENT_FILENAME: &str = "codex-apps-tools-cache.json";
 /// Filename used for the raw connector directory cache feedback attachment.
 pub const CODEX_APP_DIRECTORY_CACHE_ATTACHMENT_FILENAME: &str = "codex-app-directory-cache.json";
+/// Filename used for the live Guardian board shared by a root thread and its subagents.
+pub const GUARDIAN_MESSAGE_BOARD_ATTACHMENT_FILENAME: &str = "guardian-message-board.json";
 /// Filename used for the Windows sandbox log feedback attachment.
 pub const WINDOWS_SANDBOX_LOG_ATTACHMENT_FILENAME: &str = "windows-sandbox.log";
+/// Maximum decoded size of a locally saved diagnostic archive.
+pub const MAX_DECODED_UPLOAD_BYTES: usize = 200 * 1024 * 1024;
 const MAX_EVENT_BYTES: usize = 1024 * 1024;
+/// Media type for buffered rollout history, including files with caller-selected names.
+pub const ROLLOUT_CONTENT_TYPE: &str = "application/jsonl";
+/// Image database containing only the images selected for this report.
+pub use codex_rollout::IMAGE_DB_FILENAME as ROLLOUT_IMAGES_FILENAME;
+/// Lists referenced images that could not be included with the selected rollouts.
+pub const ROLLOUT_IMAGE_OMISSIONS_FILENAME: &str = "omitted-rollout-images.txt";
 const DEFAULT_MAX_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
 pub(crate) const REPORTING_REMOVED: &str =
     "External feedback reporting is not available in Lemex; diagnostics remain local.";
@@ -240,10 +250,13 @@ impl CodexFeedback {
             .with_filter(
                 Targets::new()
                     .with_default(Level::TRACE)
+                    .with_target(codex_protocol::hooks::HOOK_TIMING_TARGET, LevelFilter::OFF)
                     // Opted-in content belongs to the configured OTLP destination, not feedback.
                     .with_target("codex_otel.log_only", LevelFilter::OFF)
                     .with_target("codex_http_client::transport", LevelFilter::DEBUG)
                     .with_target("codex_api::sse", LevelFilter::DEBUG)
+                    // rmcp can log untrusted OAuth metadata, including signed URLs.
+                    .with_target("rmcp::transport::auth", LevelFilter::INFO)
                     // `tracing-log` checks legacy log records against their original
                     // target before re-emitting them as `log`; tungstenite TRACE
                     // includes full websocket frames and authenticated handshakes.
@@ -284,7 +297,7 @@ impl CodexFeedback {
             feedback_diagnostics: FeedbackDiagnostics::collect_from_env(),
             thread_id: session_id
                 .map(|id| id.to_string())
-                .unwrap_or("no-active-thread-".to_string() + &ThreadId::new().to_string()),
+                .unwrap_or_else(|| format!("no-active-thread-{}", ThreadId::new())),
         }
     }
 }
@@ -383,13 +396,51 @@ pub struct FeedbackAttachmentPath {
 }
 
 impl FeedbackAttachmentPath {
+    /// Returns the original compressed file when decoding fails and no preferred plain rollout exists.
+    fn undecodable_rollout_path(&self, error: &io::Error) -> Option<PathBuf> {
+        codex_rollout::rollout_id_from_path(&self.path)?;
+        let plain = codex_rollout::plain_rollout_path(&self.path);
+        (error.raw_os_error().is_none()
+            && matches!(
+                error.kind(),
+                io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData | io::ErrorKind::Other
+            )
+            && !plain.try_exists().unwrap_or(true))
+        .then(|| plain.with_extension("jsonl.zst"))
+    }
+
     /// Read a whole regular file within the caller's size limit.
     pub fn read_attachment(&self, max_bytes: usize) -> io::Result<Option<FeedbackAttachment>> {
+        self.read_attachment_bytes(max_bytes, /*known_rollout*/ false)
+    }
+
+    /// Reads a recognized rollout as decoded JSONL, including one with a custom filename.
+    pub fn read_rollout_attachment(
+        &self,
+        max_bytes: usize,
+    ) -> io::Result<Option<FeedbackAttachment>> {
+        let decoded = self.read_attachment_bytes(max_bytes, /*known_rollout*/ true);
+        // A custom archive was explicitly selected as a file. Preserve those exact
+        // compressed bytes if decoding is corrupt or exceeds the inspection budget.
+        if self.path.extension().is_some_and(|ext| ext == "zst")
+            && codex_rollout::rollout_id_from_path(&self.path).is_none()
+            && !matches!(decoded, Ok(Some(_)))
+        {
+            return self.read_attachment(max_bytes);
+        }
+        decoded
+    }
+
+    fn read_attachment_bytes(
+        &self,
+        max_bytes: usize,
+        known_rollout: bool,
+    ) -> io::Result<Option<FeedbackAttachment>> {
         let mut attachment_path = self.path.clone();
-        let mut rollout_path = codex_rollout::rollout_id_from_path(&self.path)
-            .map(|_| codex_rollout::plain_rollout_path(&self.path));
+        let is_rollout = known_rollout || codex_rollout::rollout_id_from_path(&self.path).is_some();
+        let mut rollout_path = is_rollout.then(|| codex_rollout::plain_rollout_path(&self.path));
         let mut raw_rollout = false;
-        let decoded = if let Some(plain_path) = &rollout_path {
+        let decoded = if rollout_path.is_some() {
             match codex_rollout::read_rollout_prefix(&self.path, max_bytes.saturating_add(1)) {
                 Ok(Some(buffer)) => Some(buffer),
                 Ok(None) => {
@@ -398,24 +449,15 @@ impl FeedbackAttachmentPath {
                     );
                     return Ok(None);
                 }
-                Err(error)
-                    if error.raw_os_error().is_none()
-                        && matches!(
-                            error.kind(),
-                            io::ErrorKind::UnexpectedEof
-                                | io::ErrorKind::InvalidData
-                                | io::ErrorKind::Other
-                        )
-                        && !plain_path.try_exists().unwrap_or(true) =>
-                {
-                    // Preserve a selected, undecodable archive for diagnosis. Never replace
-                    // a preferred plain rollout with its potentially stale compressed sibling.
-                    attachment_path = plain_path.with_extension("jsonl.zst");
+                Err(error) => {
+                    let Some(raw_path) = self.undecodable_rollout_path(&error) else {
+                        return Err(error);
+                    };
+                    attachment_path = raw_path;
                     rollout_path = None;
                     raw_rollout = true;
                     None
                 }
-                Err(error) => return Err(error),
             }
         } else {
             None
@@ -469,6 +511,7 @@ impl FeedbackAttachmentPath {
             .extension()
             .and_then(|extension| extension.to_str())
         {
+            _ if known_rollout && !raw_rollout => ROLLOUT_CONTENT_TYPE.to_string(),
             Some(extension) if extension.eq_ignore_ascii_case("jsonl") => "text/plain".to_string(),
             _ => mime_guess::from_path(&filename)
                 .first_or_octet_stream()
@@ -498,7 +541,16 @@ pub struct FeedbackAttachment {
     pub buffer: Vec<u8>,
 }
 
-/// Legacy feedback request inputs retained for client compatibility.
+/// Frozen rollouts and their optional, generated image data. A selected file is
+/// always required, even when its name matches one of the generated attachments.
+#[derive(Default)]
+pub struct FeedbackRollouts {
+    pub selected: Vec<FeedbackAttachment>,
+    pub images: Option<FeedbackAttachment>,
+    pub omissions: Option<FeedbackAttachment>,
+}
+
+/// Inputs that control one feedback upload to Sentry.
 ///
 /// The caller is responsible for applying any user-consent gate before setting
 /// `include_logs` or passing diagnostic attachments. This type only describes
@@ -508,10 +560,8 @@ pub struct FeedbackUploadOptions<'a> {
     pub reason: Option<&'a str>,
     pub tags: Option<&'a BTreeMap<String, String>>,
     pub include_logs: bool,
-    /// Owned diagnostics and frozen rollout prefixes that are safe to upload.
-    ///
-    /// Diagnostics follow `codex-logs.log`; rollout prefixes join the archive with
-    /// path-backed rollouts. Callers must apply any user consent gate first.
+    pub rollouts: FeedbackRollouts,
+    /// Owned diagnostics that follow the logs in the upload.
     pub extra_attachments: Vec<FeedbackAttachment>,
     pub extra_attachment_paths: &'a [FeedbackAttachmentPath],
     pub session_source: Option<SessionSource>,
@@ -559,6 +609,8 @@ impl FeedbackSnapshot {
         self.feedback_diagnostics.attachment_text()
     }
 
+    /// External report delivery is unavailable; diagnostics remain local.
+
     /// Saves the selected diagnostics locally without contacting a reporting service.
     pub fn save_feedback(&self, options: FeedbackUploadOptions<'_>, path: &Path) -> Result<()> {
         let report = serde_json::to_vec(&serde_json::json!({
@@ -594,6 +646,7 @@ impl FeedbackSnapshot {
                         .iter()
                         .map(archive::Input::Path),
                 ),
+            options.rollouts,
             archive::Limits::default(),
         )
     }

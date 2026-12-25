@@ -51,14 +51,14 @@ lemex models shortlist MODEL_A MODEL_B # Replace the shortlist.
 lemex models shortlist --clear        # Empty it without changing the default.
 lemex models reset                    # Restore the provider's initial shortlist.
 lemex model                          # Choose and save a model interactively.
-lemex model deepseek-ai/DeepSeek-V4.1-Flash-1017 --reasoning max
+lemex model deepseek-ai/DeepSeek-V4.1-Flash-1214 --reasoning max
 lemex model --reasoning high          # Change the saved model's reasoning.
 lemex model Qwen/Qwen3.5-397B-A17B     # Switch and clear the previous override.
 lemex model --reasoning default       # Use the selected model's default.
 lemex models --json                   # Machine-readable IDs and capabilities.
 ```
 
-Inside Lemex, `/model` shows your shortlist. RCP initially uses the six curated
+Inside Lemex, `/model` shows your shortlist. RCP initially uses the five curated
 models; a custom provider starts with its configured default. Models not listed
 for the current key cannot be selected. Choose **Add model…** and search by name
 or ID. Select a result to add or remove it from the shortlist without switching

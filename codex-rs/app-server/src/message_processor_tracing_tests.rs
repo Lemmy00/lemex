@@ -255,6 +255,7 @@ pub(super) async fn build_test_processor(
 
     let outgoing = Arc::new(OutgoingMessageSender::new(outgoing_tx));
     let processor = Arc::new(MessageProcessor::new(MessageProcessorArgs {
+        inherit_launcher_mcp: false,
         cloud_skill_provider: None,
         outgoing,
         arg0_paths: Arg0DispatchPaths::default(),

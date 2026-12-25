@@ -8,6 +8,7 @@ use codex_protocol::models::ImageReference;
 use codex_protocol::models::ResponseItem;
 use pretty_assertions::assert_eq;
 use std::borrow::Cow;
+use std::sync::Arc;
 
 #[test]
 fn native_agent_admission_uses_current_history_and_preserves_identity() {
@@ -323,6 +324,7 @@ fn recovery_shortens_older_history_only_after_optional_evidence() {
 fn planned_action_budget_omits_descriptions_without_changing_arguments() {
     let reason = format!("reason-start {} reason-end", "x".repeat(/*n*/ 10_000));
     let action = crate::PlannedAction {
+        arguments_truncated: false,
         kind: crate::PlannedActionKind::Command {
             json: r#"{"tool":"write_record","arguments":{"description":"required payload"}}"#
                 .to_owned(),
@@ -407,7 +409,7 @@ fn budget_reserves_existing_context_and_preserves_required_messages() {
     .into_annotated_message();
     let image = ContentItem::InputImage {
         image: ImageReference::Inline {
-            image_url: "data:image/png;base64,AAAA".to_owned(),
+            image_url: Arc::from("data:image/png;base64,AAAA"),
         },
         detail: None,
     };
@@ -512,7 +514,7 @@ fn image_accounting_preserves_later_eviction_policy() {
                 Budgeted::optional(
                     ContentItem::InputImage {
                         image: ImageReference::Inline {
-                            image_url: "rejected-image".to_owned(),
+                            image_url: Arc::from("rejected-image"),
                         },
                         detail: None,
                     },
@@ -546,19 +548,20 @@ fn image_accounting_preserves_later_eviction_policy() {
     );
     let delivered = [user_message(vec![ContentItem::InputImage {
         image: ImageReference::Inline {
-            image_url: "prepared-image".to_owned(),
+            image_url: Arc::from("prepared-image"),
         },
         detail: Some(codex_protocol::models::ImageDetail::High),
     }])];
     // A host-prepared reference matches delivered history even when source detail differs.
-    context.retain_new_images(&delivered, |image, _| match image {
+    let image_count = context.retain_new_images(&delivered, |image, _| match image {
         ImageReference::Inline { .. } => Some(Cow::Owned(ImageReference::Inline {
-            image_url: "prepared-image".to_owned(),
+            image_url: Arc::from("prepared-image"),
         })),
         ImageReference::File { .. } => Some(Cow::Borrowed(image)),
     });
+    assert_eq!(image_count, 1);
     let mut rejected = context.clone();
-    rejected.retain_new_images(&[], |_, _| None);
+    assert_eq!(rejected.retain_new_images(&[], |_, _| None), 0);
     assert_eq!(rejected.truncations.len(), 1);
     let mut continued = context.clone();
     let completed = context.clone().into_messages();
@@ -618,13 +621,13 @@ fn image_accounting_preserves_later_eviction_policy() {
 
     let older = ContentItem::InputImage {
         image: ImageReference::Inline {
-            image_url: "older-image".to_owned(),
+            image_url: Arc::from("older-image"),
         },
         detail: None,
     };
     let newer = ContentItem::InputImage {
         image: ImageReference::Inline {
-            image_url: "newer-image".to_owned(),
+            image_url: Arc::from("newer-image"),
         },
         detail: None,
     };

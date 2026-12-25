@@ -7,6 +7,7 @@ use super::*;
 
 #[derive(Clone)]
 pub(super) struct ViewSnapshot {
+    pub(super) aligned_y: Option<u16>,
     pub(super) cells: Arc<[Arc<dyn HistoryCell>]>,
     pub(super) pinned: HashMap<EntryKey, Arc<TextLayout>>,
     pub(super) activities: HashMap<EntryKey, Arc<[String]>>,
@@ -15,6 +16,9 @@ pub(super) struct ViewSnapshot {
 }
 
 impl TranscriptView {
+    /// Rebind a parked reader to the current Dot message by ID. A copied selection
+    /// keeps its original text, while an ordinary reading anchor follows edits and reactions.
+
     pub(super) fn snapshot(&self) -> Option<&ViewSnapshot> {
         self.selection
             .as_ref()
@@ -71,6 +75,7 @@ impl TranscriptView {
             pinned.insert(anchor.key, base);
         }
         ViewSnapshot {
+            aligned_y: self.aligned_cells.as_ref().map(|_| self.rows_area.y),
             cells,
             pinned,
             activities,
@@ -81,17 +86,23 @@ impl TranscriptView {
         }
     }
 
-    /// Keep the parked reading revision and rebind a quiet tail to its replayed identity.
+    /// Hold the exact revision the reader saw across a fresh subscription.
+    pub(crate) fn take_for_replay(&mut self, parked: &[Arc<dyn HistoryCell>]) -> Self {
+        let following = self.is_following() && self.history.has_unloaded_history();
+        if matches!(self.position, Position::Reading(_)) && self.snapshot().is_none() {
+            self.held_reading = Some(self.capture_snapshot(parked));
+        } else if following && self.aligned_cells.is_none() {
+            self.visible.clear();
+        }
+        std::mem::take(self)
+    }
+
     pub(crate) fn restore_after_replay(
         &mut self,
-        parked: &[Arc<dyn HistoryCell>],
         replayed: &[Arc<dyn HistoryCell>],
         replay_may_have_output: bool,
         replayed_live: Option<ActiveCellTranscriptKey>,
     ) {
-        if matches!(self.position, Position::Reading(_)) && self.snapshot().is_none() {
-            self.held_reading = Some(self.capture_snapshot(parked));
-        }
         if !replay_may_have_output {
             self.last_tail = replayed.last().map(EntryKey::cell);
             // The parked display and replayed widget may represent the same stream differently.
@@ -134,6 +145,13 @@ impl TranscriptView {
                 }
                 self.held_reading = Some(snapshot);
             }
+        } else if self.aligned_cells.is_some() && !self.search.has_active_query() && true {
+            // Pause new output on scroll. Stable Find matches already retain their context.
+            if self.held_reading.is_none() {
+                let mut snapshot = self.capture_snapshot(cells);
+                snapshot.pinned.remove(&anchor.key);
+                self.held_reading = Some(snapshot);
+            }
         } else if self.held_reading.is_some()
             && let Some(index) = cells
                 .iter()
@@ -153,6 +171,7 @@ impl TranscriptView {
 
     pub(super) fn rewrap_snapshot(&mut self, width: u16) {
         if let Some(snapshot) = self.snapshot_mut() {
+            snapshot.pinned.retain(|_, layout| true);
             for layout in snapshot.pinned.values_mut() {
                 *layout = Arc::new(layout.rewrap(width));
             }

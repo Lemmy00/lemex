@@ -1,4 +1,4 @@
-"""Command-line interface for building Codex package directories."""
+"""Command-line interface for building Lemex package directories."""
 
 import argparse
 import re
@@ -50,7 +50,7 @@ def parse_args() -> argparse.Namespace:
 
 def create_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Build a canonical Codex package directory and optional archive.",
+        description="Build a canonical Lemex package directory and optional archive.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument(
@@ -65,7 +65,7 @@ def create_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--variant",
         choices=sorted(PACKAGE_VARIANTS),
-        default="codex",
+        default="lemex",
         help="Package variant to build.",
     )
     parser.add_argument(
@@ -91,6 +91,11 @@ def create_parser() -> argparse.ArgumentParser:
             "Optional archive output path. May be repeated. Supported suffixes: "
             ".tar.gz, .tgz, .tar.zst, .zip."
         ),
+    )
+    parser.add_argument(
+        "--fast-compression",
+        action="store_true",
+        help="Use level 1 for gzip and zstd tar archives consumed by smoke tests.",
     )
     parser.add_argument(
         "--force",
@@ -265,7 +270,12 @@ def assemble_package(args: argparse.Namespace) -> Path:
 def archive_package(package_dir: Path, args: argparse.Namespace) -> None:
     for archive_output in args.archive_output:
         archive_path = archive_output.resolve()
-        write_archive(package_dir, archive_path, force=args.force)
+        write_archive(
+            package_dir,
+            archive_path,
+            force=args.force,
+            fast_compression=args.fast_compression,
+        )
         print(f"Built Codex package archive at {archive_path}")
 
     print(f"Built Codex package directory at {package_dir}")

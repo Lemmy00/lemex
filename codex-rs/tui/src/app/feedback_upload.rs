@@ -8,9 +8,9 @@ use codex_app_server_client::AppServerPath;
 use codex_app_server_client::AppServerRequestHandle;
 use codex_app_server_client::TypedRequestError;
 use codex_app_server_protocol::ClientRequest;
+use codex_app_server_protocol::FeedbackParams;
 use codex_app_server_protocol::FeedbackSaveParams;
 use codex_app_server_protocol::FeedbackSaveResponse;
-use codex_app_server_protocol::FeedbackUploadParams;
 use codex_app_server_protocol::RequestId;
 use codex_feedback::CodexFeedback;
 use codex_utils_path_uri::LegacyAppPathString;
@@ -27,10 +27,13 @@ const FEEDBACK_DIR: &str = "feedback";
 pub(super) async fn deliver_feedback(
     request_handle: AppServerRequestHandle,
     codex_home: Option<AppServerPath>,
-    mut params: FeedbackUploadParams,
+    mut params: FeedbackParams,
     feedback: CodexFeedback,
     destination: FeedbackDestination,
 ) -> Result<FeedbackReceipt> {
+    if matches!(destination, FeedbackDestination::OpenAi(_)) {
+        return Err(eyre!("External feedback reporting is unavailable in Lemex"));
+    }
     let fs = AppServerFileSystem { request_handle };
     let staging_dir = codex_home
         .as_ref()
@@ -71,7 +74,7 @@ pub(super) async fn deliver_feedback(
         }
     }
     let result = match destination {
-        FeedbackDestination::OpenAi => {
+        FeedbackDestination::OpenAi(_) => {
             Err(eyre!("External feedback reporting is unavailable in Lemex"))
         }
         FeedbackDestination::LocalZip => save_feedback_zip(&fs, codex_home.as_ref(), params)
@@ -90,7 +93,7 @@ pub(super) async fn deliver_feedback(
 async fn save_feedback_zip(
     fs: &AppServerFileSystem,
     codex_home: Option<&AppServerPath>,
-    params: FeedbackUploadParams,
+    params: FeedbackParams,
 ) -> Result<FeedbackReceipt> {
     let home = codex_home
         .ok_or_else(|| eyre!("The app server did not report its Lemex home directory"))?;

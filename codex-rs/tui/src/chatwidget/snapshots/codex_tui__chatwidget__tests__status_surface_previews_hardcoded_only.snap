@@ -3,5 +3,5 @@ source: tui/src/chatwidget/tests/status_surface_previews.rs
 assertion_line: 204
 expression: snapshot
 ---
-status line: my-project · feat/awesome-feature · thread title · Custom permissions · Ask for approval
+status line: my-project · feat/awesome-feature · thread title · Permissions unknown · Approval mode unknown
 terminal title: thread title | feat/awesome-feature | Tasks 0/0

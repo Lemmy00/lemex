@@ -32,6 +32,20 @@ pub const EXEC_TERMINATE_METHOD: &str = "process/terminate";
 pub const EXEC_OUTPUT_DELTA_METHOD: &str = "process/output";
 pub const EXEC_EXITED_METHOD: &str = "process/exited";
 pub const EXEC_CLOSED_METHOD: &str = "process/closed";
+pub const PLUGIN_RECONCILE_METHOD: &str = "plugin/reconcile";
+
+/// The RPC cannot override the account, service URL, or installation root.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginReconcileParams {}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginReconcileResponse {
+    pub changed: bool,
+    pub failed_remote_plugin_ids: Vec<String>,
+}
+
 pub const ENVIRONMENT_INFO_METHOD: &str = "environment/info";
 pub const ENVIRONMENT_STATUS_METHOD: &str = "environment/status";
 pub const FS_READ_FILE_METHOD: &str = "fs/readFile";
@@ -180,6 +194,9 @@ pub struct EnvironmentCapabilities {
     /// Whether this executor supports V2 capability discovery.
     #[serde(default)]
     pub capability_discovery_v2: bool,
+    /// Supports plugin/reconcile. Account access is checked when it is called.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plugin_reconcile: bool,
     /// Whether this executor supports the `environmentConfig/read` request.
     #[serde(default)]
     pub environment_config_read: bool,
@@ -337,6 +354,7 @@ impl EnvironmentInfo {
                 fs_metadata_batch: true,
                 fs_watch_missing: cfg!(target_os = "linux"),
                 capability_discovery_v2: true,
+                plugin_reconcile: false,
                 environment_config_read: true,
                 http_header_env_vars: true,
                 sandboxed_file_streaming: true,
@@ -632,6 +650,9 @@ pub struct SignalResponse {}
 #[serde(rename_all = "camelCase")]
 pub struct TerminateParams {
     pub process_id: ProcessId,
+    /// Give the process group a chance to clean up before killing it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub graceful: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -690,7 +711,7 @@ pub struct FsOpenParams {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WireFsOpenParams {
-    handle_id: String,
+    pub handle_id: String,
     path: PathUri,
     #[serde(default)]
     mode: FsOpenMode,
@@ -732,6 +753,12 @@ pub struct FsWriteBlockParams {
 #[serde(rename_all = "camelCase")]
 pub struct FsWriteBlockResponse {}
 
+/// `fs/close` prevents a pending `fs/open` from installing its handle. A replacement
+/// that already started can still truncate the file after `fs/close` succeeds.
+/// Wait for the original `fs/open` response before retrying the replacement.
+///
+/// Older executors may still install the handle after acknowledging
+/// the close. If the open succeeds, close the handle again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FsCloseParams {
@@ -1635,6 +1662,7 @@ mod tests {
                 fs_metadata_batch: false,
                 fs_watch_missing: false,
                 capability_discovery_v2: false,
+                plugin_reconcile: false,
                 environment_config_read: false,
                 http_header_env_vars: false,
                 sandboxed_file_streaming: false,

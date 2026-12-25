@@ -1,5 +1,6 @@
 #![allow(clippy::expect_used)]
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -160,6 +161,7 @@ impl CodeModeSessionDelegate for CancellationDelegate {
 fn execute_request(source: &str) -> ExecuteRequest {
     ExecuteRequest {
         tool_call_id: "call-1".to_string(),
+        namespace_instructions: HashMap::new(),
         enabled_tools: Vec::new(),
         source: source.to_string(),
         yield_time_ms: None,
@@ -240,6 +242,7 @@ async fn interrupt_yields_observations_without_stopping_the_cell() {
         description: String::new(),
         kind: CodeModeToolKind::Function,
         input_schema: None,
+        signature: None,
         input_schema_max_bytes: None,
         output_schema: None,
     }];
@@ -428,7 +431,9 @@ async fn remote_session_persists_values_forwards_delegates_and_controls_cells() 
 
     let mut callback_request = execute_request(
         r#"
-const result = await tools.echo({ value: String(load("key")) });
+const echo = ALL_TOOLS.find(tool => tool.name === "echo");
+text(echo);
+const result = await tools[echo.name]({ value: String(load("key")) });
 notify("notice");
 text(result.value);
 "#,
@@ -437,9 +442,10 @@ text(result.value);
     callback_request.enabled_tools = vec![ToolDefinition {
         name: "echo".to_string(),
         tool_name: ToolName::plain("echo"),
-        description: String::new(),
+        description: "Echo tool guidance".to_string(),
         kind: CodeModeToolKind::Function,
         input_schema: None,
+        signature: Some("echo(args: { value: string }): Promise<unknown>;".to_string()),
         input_schema_max_bytes: None,
         output_schema: None,
     }];
@@ -449,9 +455,14 @@ text(result.value);
         RuntimeResponse::Result {
             code_mode_host_duration: actual.code_mode_host_duration(),
             cell_id: cell_id("g2:2"),
-            content_items: vec![FunctionCallOutputContentItem::InputText {
-                text: "output".to_string(),
-            }],
+            content_items: vec![
+                FunctionCallOutputContentItem::InputText {
+                    text: r#"{"name":"echo","description":"Echo tool guidance","signature":"echo(args: { value: string }): Promise<unknown>;"}"#.to_string(),
+                },
+                FunctionCallOutputContentItem::InputText {
+                    text: "output".to_string(),
+                },
+            ],
             result_buffered_for: Duration::ZERO,
             error_text: None,
         }
@@ -645,6 +656,7 @@ return;
         description: String::new(),
         kind: CodeModeToolKind::Function,
         input_schema: None,
+        signature: None,
         input_schema_max_bytes: None,
         output_schema: None,
     })
@@ -783,6 +795,7 @@ async fn oversized_delegate_payloads_fail_only_the_tool_call() {
         description: String::new(),
         kind: CodeModeToolKind::Function,
         input_schema: None,
+        signature: None,
         input_schema_max_bytes: None,
         output_schema: None,
     };
@@ -990,6 +1003,7 @@ async fn child_process_loss_cleans_up_and_rebuilds_the_shared_host() {
         description: String::new(),
         kind: CodeModeToolKind::Function,
         input_schema: None,
+        signature: None,
         input_schema_max_bytes: None,
         output_schema: None,
     }];

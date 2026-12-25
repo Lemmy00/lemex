@@ -1,8 +1,9 @@
 //! Structured-output schema and normalization for generated TUI thread titles.
 //!
-//! Automatic titles use the first message until generation completes and as a fallback;
-//! a saved side chat may also replace the name it inherited at fork. Manual
-//! renames cancel pending requests; canceled events cannot affect newer requests.
+//! Automatic titles use the first prompt as a fallback. Cloud reads it from saved history.
+//! A saved side chat may also replace the name it inherited at fork. Editable
+//! suggestions use two recent exchanges and the current name. Manual renames
+//! cancel pending requests so stale results cannot affect newer ones.
 
 use super::App;
 use super::thread_events::ThreadBufferedEvent;
@@ -15,11 +16,16 @@ use crate::temporary_structured_request::run_temporary_structured_turn;
 use crate::temporary_structured_request::start_temporary_thread;
 use crate::temporary_structured_request::unsubscribe_temporary_thread;
 use codex_app_server_client::AppServerRequestHandle;
+use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::ServerNotification;
+use codex_app_server_protocol::SortDirection;
 use codex_app_server_protocol::ThreadItemPayload;
-use codex_app_server_protocol::Turn;
+use codex_app_server_protocol::ThreadItemsListResponse;
 use codex_app_server_protocol::UserInput;
 use codex_protocol::ThreadId;
+use codex_protocol::config_types::CollaborationMode;
+use codex_protocol::config_types::ModeKind;
+use codex_protocol::config_types::Settings;
 use codex_protocol::models::MessagePhase;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_utils_string::truncate_middle_with_marker;
@@ -30,6 +36,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 use std::collections::VecDeque;
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -50,19 +57,23 @@ impl App {
         thread_id: ThreadId,
         destination: ThreadTitleDestination,
     ) {
-        self.pending_thread_titles.remove(&(thread_id, destination));
+        self.threads
+            .pending_thread_titles
+            .remove(&(thread_id, destination));
     }
 
     /// A saved manual name supersedes any pending title generation for that thread.
     pub(super) fn cancel_thread_title_generation(&mut self, thread_id: ThreadId) {
-        self.pending_thread_titles.retain(|(id, _), cancellation| {
-            if *id == thread_id {
-                cancellation.cancel();
-                false
-            } else {
-                true
-            }
-        });
+        self.threads
+            .pending_thread_titles
+            .retain(|(id, _), cancellation| {
+                if *id == thread_id {
+                    cancellation.cancel();
+                    false
+                } else {
+                    true
+                }
+            });
     }
 
     /// Generate a title without blocking the UI loop.
@@ -76,8 +87,10 @@ impl App {
     ) {
         let request_handle = app_server.request_handle();
 
-        let std::collections::hash_map::Entry::Vacant(entry) =
-            self.pending_thread_titles.entry((thread_id, destination))
+        let std::collections::hash_map::Entry::Vacant(entry) = self
+            .threads
+            .pending_thread_titles
+            .entry((thread_id, destination))
         else {
             return;
         };
@@ -85,7 +98,7 @@ impl App {
         let (prompt, fallback_title) = match destination {
             ThreadTitleDestination::Automatic => {
                 let fallback = fallback_thread_title(source_text);
-                if !self.side_threads.contains_key(&thread_id)
+                if !self.threads.side_threads.contains_key(&thread_id)
                     && let Some(title) = &fallback
                 {
                     self.chat_widget
@@ -110,9 +123,26 @@ impl App {
             self.chat_widget.current_model().to_string()
         };
         let effort = (model == THREAD_TITLE_MODEL).then_some(ReasoningEffort::Low);
-        let event_sender = self.app_event_tx.clone();
+        let backend_id = app_server.backend_id();
+        let event_sender = self.backend_completion_sender(backend_id);
 
         let config = self.chat_widget.config_ref();
+        // Only a model replacement invalidates the saved effort. A provider
+        // edit (for example, a rename) can leave both preferences valid.
+        let (effort, provider_model) = if effort.is_none()
+            && let Some(crate::app_server_session::ProviderModelFallback {
+                provider,
+                model: selected,
+            }) = &self.provider_fallback
+            && provider == &config.model_provider_id
+            && selected == &model
+        {
+            let effort = self.chat_widget.current_reasoning_effort();
+            let provider_model = effort.is_none().then(|| model.clone());
+            (effort, provider_model)
+        } else {
+            (effort, None)
+        };
         let options = TemporaryStructuredThreadOptions {
             kind: TemporaryThreadKind::Title,
             model,
@@ -131,6 +161,8 @@ impl App {
                 .map_err(|error| error.to_string());
 
             event_sender.send(AppEvent::ThreadTitleStarted {
+                backend_id,
+                origin: crate::app_event::OriginRequestHandle(request_handle),
                 cancellation,
                 thread_id,
                 destination,
@@ -138,6 +170,7 @@ impl App {
                 expected_name,
                 fallback_title,
                 effort,
+                provider_model,
                 result,
             });
         });
@@ -148,18 +181,19 @@ impl App {
     pub(super) fn on_thread_title_started(
         &mut self,
         app_server: &mut AppServerSession,
+        request_handle: codex_app_server_client::AppServerRequestHandle,
         thread_id: ThreadId,
         destination: ThreadTitleDestination,
         prompt: String,
         expected_name: Option<String>,
         fallback_title: Option<String>,
         effort: Option<ReasoningEffort>,
+        provider_model: Option<String>,
         result: Result<String, String>,
         cancellation: CancellationToken,
     ) {
         if cancellation.is_cancelled() {
             if let Ok(temporary_thread_id) = result {
-                let request_handle = app_server.request_handle();
                 tokio::spawn(async move {
                     unsubscribe_temporary_thread(&request_handle, temporary_thread_id).await;
                 });
@@ -187,21 +221,44 @@ impl App {
             }
         };
 
+        if !self
+            .backend_registry
+            .observe(app_server.backend_id(), temporary_thread_id)
+        {
+            self.finish_thread_title_generation(thread_id, destination);
+            tokio::spawn(async move {
+                unsubscribe_temporary_thread(&request_handle, temporary_thread_id.to_string())
+                    .await;
+            });
+            return;
+        }
         let (sender, receiver) = mpsc::unbounded_channel();
-        self.temporary_structured_requests
+        self.threads
+            .temporary_structured_requests
             .insert(temporary_thread_id, (TemporaryThreadKind::Title, sender));
 
-        let request_handle = app_server.request_handle();
-        let event_sender = self.app_event_tx.clone();
+        let backend_id = app_server.backend_id();
+        let event_sender = self.backend_completion_sender(backend_id);
         tokio::spawn(async move {
+            let mut params = TemporaryThreadKind::Title.turn_params(
+                temporary_thread_id.to_string(),
+                prompt,
+                thread_title_output_schema(),
+                effort,
+            );
+            // Omitting effort alone inherits config.toml. Explicitly request
+            // the selected model's own default, just as a normal chat does.
+            params.collaboration_mode = provider_model.map(|model| CollaborationMode {
+                mode: ModeKind::Default,
+                settings: Settings {
+                    model,
+                    reasoning_effort: None,
+                    developer_instructions: None,
+                },
+            });
             let result = run_temporary_structured_turn(
                 request_handle,
-                TemporaryThreadKind::Title.turn_params(
-                    temporary_thread_id.to_string(),
-                    prompt,
-                    thread_title_output_schema(),
-                    effort,
-                ),
+                params,
                 receiver,
                 cancellation.clone(),
             )
@@ -218,6 +275,7 @@ impl App {
                 save_name.save(title, &cancellation).await;
             }
             event_sender.send(AppEvent::GeneratedThreadTitle {
+                backend_id,
                 cancellation,
                 thread_id,
                 temporary_thread_id: Some(temporary_thread_id),
@@ -238,38 +296,31 @@ impl App {
             return;
         }
 
-        let Some(channel) = self.thread_event_channels.get(&thread_id) else {
+        let Some(channel) = self.threads.thread_event_channels.get(&thread_id) else {
             self.chat_widget
                 .apply_thread_name_suggestion(thread_id, request_id, /*suggestion*/ None);
             return;
         };
 
-        let conversation = {
+        let prompt = {
             let store = channel.store.lock().await;
-            let mut seen = std::collections::HashSet::new();
-
-            recent_conversation_messages(
-                store
-                    .turns
-                    .iter()
-                    .flat_map(Turn::item_payloads)
-                    .chain(store.buffer.iter().filter_map(|event| {
-                        let ThreadBufferedEvent::Notification(notification) = event else {
-                            return None;
-                        };
-
-                        let ServerNotification::ItemCompleted(notification) = notification.as_ref()
-                        else {
-                            return None;
-                        };
-
-                        Some(&notification.item.payload)
-                    }))
-                    .filter(|item| seen.insert(item.id().to_string())),
-            )
+            let saved = store
+                .turns
+                .iter()
+                .flat_map(|turn| turn.item_payloads().map(|item| (turn.id.as_str(), item)));
+            let live = store.buffer.iter().filter_map(|event| {
+                let ThreadBufferedEvent::Notification(notification) = event else {
+                    return None;
+                };
+                let ServerNotification::ItemCompleted(item) = notification.as_ref() else {
+                    return None;
+                };
+                Some((item.turn_id.as_str(), &item.item.payload))
+            });
+            rename_suggestion_prompt(saved.chain(live), self.chat_widget.thread_name().as_deref())
         };
 
-        let Some(conversation) = conversation else {
+        let Some(prompt) = prompt else {
             self.chat_widget
                 .apply_thread_name_suggestion(thread_id, request_id, /*suggestion*/ None);
             return;
@@ -279,10 +330,55 @@ impl App {
             app_server,
             thread_id,
             ThreadTitleDestination::RenameSuggestion { request_id },
-            &conversation,
+            &prompt,
             /*expected_name*/ None,
         );
     }
+}
+
+/// Admission can precede both the stream and persistence. Only name from saved
+/// items, independently of which page happens to be in the transcript.
+async fn first_cloud_prompt(
+    mut history: AppServerSession,
+    thread_id: ThreadId,
+) -> color_eyre::Result<String> {
+    let mut cursor = None;
+    // Keep this optional read bounded. Retry the last page briefly if the
+    // submitted prompt hasn't been persisted yet.
+    for delay_ms in [100, 500, 2_000, 8_000, 0] {
+        let mut params = crate::app_server_session::thread_items_page_params(
+            thread_id,
+            /*turn_id*/ None,
+            cursor.clone(),
+            if cursor.is_none() { 1 } else { 16 },
+        );
+        params.sort_direction = Some(SortDirection::Asc);
+        let request_id = history.next_request_id();
+        // A slow read shares the Cloud command queue with navigation.
+        let page: ThreadItemsListResponse = tokio::time::timeout(
+            Duration::from_secs(5),
+            history
+                .request_handle()
+                .request_typed(ClientRequest::ThreadItemsList { request_id, params }),
+        )
+        .await??;
+        for item in page.data {
+            if let ThreadItemPayload::UserMessage { content, .. } = item.item.payload
+                && let Some(text) = user_message_text(&content)
+            {
+                return Ok(text);
+            }
+        }
+        if let Some(next) = page.next_cursor {
+            if cursor.as_ref() == Some(&next) {
+                break;
+            }
+            cursor = Some(next);
+        } else if delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+    }
+    Err(color_eyre::eyre::eyre!("First Cloud prompt unavailable"))
 }
 
 /// Constrain generated metadata to one nonempty title within the display limit.
@@ -527,3 +623,86 @@ pub(super) fn parse_thread_title(response: &str) -> Option<String> {
 #[cfg(test)]
 #[path = "thread_title_tests.rs"]
 mod tests;
+
+fn rename_suggestion_prompt<'a>(
+    items: impl DoubleEndedIterator<Item = (&'a str, &'a ThreadItemPayload)>,
+    previous_title: Option<&str>,
+) -> Option<String> {
+    #[derive(Default)]
+    struct Exchange<'a> {
+        id: Option<&'a str>,
+        user: Option<String>,
+        answer: Option<&'a str>,
+        legacy_answer: Option<&'a str>,
+    }
+
+    let mut turns: [Exchange; 2] = Default::default();
+    // A turn can span saved and live items. One slot per role keeps the latest copy.
+    for (id, item) in items.rev() {
+        // Stop on older dialogue, not on a late tool completion from another turn.
+        let slot = turns
+            .iter_mut()
+            .find(|turn| turn.id.is_none_or(|key| key == id));
+        match item {
+            ThreadItemPayload::UserMessage { content, .. } => {
+                let Some(turn) = slot else { break };
+                if turn.user.is_none()
+                    && let Some(text) = user_message_text(content)
+                {
+                    turn.id = Some(id);
+                    turn.user = Some(title_excerpt(&text));
+                }
+            }
+            ThreadItemPayload::AgentMessage { text, phase, .. }
+                if matches!(phase, Some(MessagePhase::FinalAnswer) | None)
+                    && !crate::chatwidget::is_private_realtime_agent_item(item)
+                    && !text.trim().is_empty() =>
+            {
+                let Some(turn) = slot else { break };
+                // A late request can reopen a turn after an earlier final answer.
+                if turn.user.is_some() {
+                    continue;
+                }
+                turn.id = Some(id);
+                if phase.is_some() {
+                    turn.answer.get_or_insert(text);
+                } else {
+                    turn.legacy_answer.get_or_insert(text);
+                }
+            }
+            _ => continue,
+        }
+        if turns.iter().all(|turn| turn.user.is_some()) {
+            break;
+        }
+    }
+    let turns = turns
+        .iter()
+        .rev()
+        .filter(|turn| turn.id.is_some())
+        .map(|turn| {
+            json!({
+                "assistant": turn.answer.or(turn.legacy_answer).map(title_excerpt),
+                "user": turn.user,
+            })
+        })
+        .collect::<Vec<_>>();
+    if turns.is_empty() {
+        return None;
+    }
+    let instructions = thread_title_instructions();
+    let context = json!({
+        "previousTitle": previous_title.map(title_excerpt),
+        "turns": turns,
+    });
+    Some(format!(
+        "{instructions}\n\
+         Prioritize the current task and latest substantive user request. \
+         Use the previous title as a hint only if it still describes the subject.\n\n\
+         Recent conversation messages:\n{context}"
+    ))
+}
+
+fn title_excerpt(text: &str) -> String {
+    text.trim().chars().take(2_000).collect()
+}

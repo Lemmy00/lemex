@@ -3,6 +3,7 @@
 use super::AppServerSession;
 use super::AppServerStartedThread;
 use super::HistoryHydrationScope;
+use super::ResumeClaim;
 use super::ResumeModelSettings;
 use super::ThreadHistorySupport;
 use super::ThreadParamsMode;
@@ -21,16 +22,28 @@ use codex_app_server_protocol::SortDirection;
 use codex_app_server_protocol::ThreadHistoryMode;
 use codex_app_server_protocol::ThreadResumeParams;
 use codex_app_server_protocol::ThreadResumeResponse;
+use codex_app_server_protocol::ThreadStatus;
 use codex_app_server_protocol::ThreadTurnsListParams;
-use codex_app_server_protocol::ThreadTurnsListResponse;
 use codex_app_server_protocol::TurnItemsView;
+use codex_app_server_protocol::TurnsPage;
+use codex_config::ConfigLayerSource;
 use codex_protocol::ThreadId;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::LegacyAppPathString;
 use color_eyre::eyre::Result;
+use tokio_util::task::AbortOnDropHandle;
 
 // Bound recovery to recent messages when item paging is unavailable.
 const READ_ONLY_HISTORY_TURN_LIMIT: u32 = 100;
+
+pub(crate) enum PreparedNavigation {
+    Attached(Box<NavigationResume>),
+}
+
+pub(crate) struct NavigationResume {
+    pub(crate) thread: AppServerStartedThread,
+    pub(crate) replaced_stream: bool,
+}
 
 impl AppServerSession {
     /// Read a conflicting thread without taking its writer lease. This is a snapshot, not an
@@ -41,7 +54,9 @@ impl AppServerSession {
         local_settings: &crate::local_settings::LocalSettings,
         thread_id: ThreadId,
     ) -> Result<(AppServerStartedThread, Option<&'static str>)> {
-        let mut thread = self.thread_read(thread_id, /*include_turns*/ false).await?;
+        let mut thread = {
+            self.thread_read(thread_id, /*include_turns*/ false).await?
+        };
         let mut history_notice = None;
         if let Err(error) = self
             .hydrate_initial_thread_history(
@@ -54,19 +69,22 @@ impl AppServerSession {
             )
             .await
         {
-            if thread.history_mode == ThreadHistoryMode::Legacy {
+            if thread.history_mode == ThreadHistoryMode::Legacy
+                || self.thread_params_mode() == ThreadParamsMode::Cloud
+            {
                 return Err(error);
             }
             // Summary pages retain user messages and final replies without scanning
             // every tool item when the item-paging endpoint is unavailable.
             tracing::warn!("Failed to page read-only thread history; trying summary pages");
             let request_id = self.next_request_id();
-            let page: ThreadTurnsListResponse = self
+            let page: TurnsPage = self
                 .request_handle
                 .request_typed(ClientRequest::ThreadTurnsList {
                     request_id,
                     params: ThreadTurnsListParams {
                         thread_id: thread_id.to_string(),
+                        defer_images: false,
                         cursor: None,
                         limit: Some(READ_ONLY_HISTORY_TURN_LIMIT),
                         sort_direction: Some(SortDirection::Desc),
@@ -92,9 +110,14 @@ impl AppServerSession {
             AskForApproval::from(config.permissions.approval_policy.value()),
             config.approvals_reviewer,
             config.permissions.permission_profile().clone(),
+            /*confirmed_profile*/ None,
             config.permissions.active_permission_profile(),
             super::decode_thread_cwd(&thread.cwd, self.path_convention())?,
-            LegacyAppPathString::from_abs_paths(&config.workspace_roots),
+            super::decode_workspace_roots(
+                &LegacyAppPathString::from_abs_paths(&config.workspace_roots),
+                /*local_start*/ false,
+            )
+            .map_err(color_eyre::eyre::Report::msg)?,
             Vec::new(),
             thread.reasoning_effort,
             local_settings,
@@ -144,7 +167,7 @@ impl AppServerSession {
         thread_id: ThreadId,
         model_settings: ResumeModelSettings,
     ) -> Result<AppServerStartedThread> {
-        Box::pin(self.resume_thread_with_permission_overrides(
+        crate::boxed_future!(self.resume_thread_with_permission_overrides(
             local_settings,
             config,
             thread_id,
@@ -155,22 +178,21 @@ impl AppServerSession {
     }
 
     /// Prepare a saved Cloud task without displacing the displayed attachment on failure.
-    pub(crate) async fn resume_thread_for_navigation(
+    pub(crate) async fn prepare_thread_for_navigation(
         &mut self,
         local_settings: &crate::local_settings::LocalSettings,
         config: Config,
         thread_id: ThreadId,
         model_settings: ResumeModelSettings,
-        permission_overrides: crate::resume_permissions::ResumePermissions,
-    ) -> Result<AppServerStartedThread> {
-        Box::pin(self.resume_thread_with_permission_overrides(
-            local_settings,
-            config,
-            thread_id,
-            model_settings,
-            permission_overrides,
-        ))
-        .await
+        _scope: HistoryHydrationScope<'static>,
+        _fork_parent: Option<ThreadId>,
+    ) -> Result<PreparedNavigation> {
+        let thread =
+            Box::pin(self.resume_thread(local_settings, config, thread_id, model_settings)).await?;
+        Ok(PreparedNavigation::Attached(Box::new(NavigationResume {
+            thread,
+            replaced_stream: false,
+        })))
     }
 
     pub(crate) async fn resume_thread_with_permission_overrides(
@@ -186,32 +208,42 @@ impl AppServerSession {
                 .check_namespace(&self.request_handle, &config.cwd)
                 .await?;
         }
-        let session_config = if matches!(
-            model_settings,
+        let mut launch = super::LaunchOverrides::for_session(&config, self.thread_params_mode());
+        let model = match &model_settings {
+            ResumeModelSettings::Launch { model, .. } => model.as_deref(),
             ResumeModelSettings::RestoreFromThread
-                | ResumeModelSettings::PreserveExistingThread
-                | ResumeModelSettings::PreserveSideConversation
-        ) {
-            config.clone()
-        } else {
-            self.session_config_with_effective_service_tier(&config)
+            | ResumeModelSettings::Navigate
+            | ResumeModelSettings::PreserveExistingThread
+            | ResumeModelSettings::Reconnect
+            | ResumeModelSettings::PreserveSideConversation => None,
         };
+        // A catalog default or Fast opt-out here would suppress restoration of the saved tier.
+        launch.service_tier = super::launch_overrides::launch_tier(&config.config_layer_stack)
+            .and_then(|tier| {
+                self.request_service_tier(Some(&tier), model, &config, local_settings)
+            });
         let mut params = thread_resume_params_from_config(
-            session_config,
+            launch,
+            config.clone(),
             thread_id,
             self.thread_params_mode(),
             self.remote_cwd_override.as_deref(),
-            model_settings,
+            model_settings.clone(),
             permission_overrides,
         );
         if self.thread_params_mode().settings_owner() == ThreadSettingsOwner::Client
-            && model_settings == ResumeModelSettings::OverrideFromCurrentConfig
+            && matches!(model_settings, ResumeModelSettings::Launch { .. })
         {
             params.model_provider = self.explicit_model_provider(&config);
         }
+        let expected_provider = if self.has_daemon_provider_override() {
+            params.model_provider.clone()
+        } else {
+            None
+        };
         if self.thread_params_mode().settings_owner() == ThreadSettingsOwner::Client {
             self.thread_tool_transport()
-                .configure_mcp(&mut params.config);
+                .configure_mcp(&mut params.config, Some(thread_id));
         }
         let paginated = self.history_support == ThreadHistorySupport::Paginated;
         let cached_legacy = paginated
@@ -232,12 +264,34 @@ impl AppServerSession {
         let metadata = Box::pin(self.thread_read(thread_id, /*include_turns*/ false))
             .await
             .ok();
+        // Launch search is absent from the saved thread. Restore it on cold
+        // reconnects and side-chat reopens, leaving other attachments untouched.
+        if matches!(
+            model_settings,
+            ResumeModelSettings::Reconnect | ResumeModelSettings::PreserveSideConversation
+        ) && self.thread_params_mode() == ThreadParamsMode::Embedded
+            && !self.uses_embedded_app_server()
+            && metadata
+                .as_ref()
+                .is_some_and(|thread| thread.status == ThreadStatus::NotLoaded)
+            && let Some(layer) = config
+                .config_layer_stack
+                .layers_high_to_low()
+                .find(|layer| layer.config.get("web_search").is_some())
+            && layer.name == ConfigLayerSource::SessionFlags
+            && layer.config["web_search"].as_str() == Some("live")
+        {
+            params
+                .config
+                .get_or_insert_default()
+                .insert("web_search".into(), "live".into());
+        }
         // A fresh load applies managed rules. A loaded thread's sandbox summary
         // cannot confirm its proxy rules or filesystem restrictions.
         if permission_overrides.confirm_preset
-            && metadata.as_ref().is_none_or(|thread| {
-                thread.status != codex_app_server_protocol::ThreadStatus::NotLoaded
-            })
+            && metadata
+                .as_ref()
+                .is_none_or(|thread| thread.status != ThreadStatus::NotLoaded)
         {
             if config.managed_network_requirements_enabled() {
                 color_eyre::eyre::bail!(
@@ -268,6 +322,8 @@ impl AppServerSession {
         }
         let request_id = self.next_request_id();
         let exclude_turns = params.exclude_turns;
+        // A failed background resume may still be releasing this connection's subscription.
+        let mut subscribed = self.resume_locks.for_thread(thread_id).lock_owned().await;
         let resume_response = self
             .request_handle
             .request_typed(ClientRequest::ThreadResume {
@@ -298,6 +354,46 @@ impl AppServerSession {
                 ));
             }
         };
+        // The server subscribed this connection even if we reject the payload.
+        if !self.preparing_saved_chat {
+            *subscribed = ResumeClaim::Foreground;
+        } else if *subscribed == ResumeClaim::Unclaimed {
+            *subscribed = ResumeClaim::SavedChat;
+        }
+        if let Some(subscribed) = &mut self.attachment_subscribed {
+            *subscribed = true;
+        }
+        Self::validate_thread_response(&response.thread, thread_id)?;
+        if model_settings == ResumeModelSettings::Navigate
+            && self.thread_params_mode() == ThreadParamsMode::Remote
+            && let Some(path) = self.remote_cwd_override()
+        {
+            let path = path.to_string_lossy().into_owned();
+            let requested =
+                crate::config_update::resolve_remote_cwd(&self.request_handle, path).await?;
+            let saved = super::decode_thread_cwd(&response.cwd, self.path_convention())?;
+            if crate::config_update::directory_spelling(requested)
+                != crate::config_update::directory_spelling(saved)
+            {
+                color_eyre::eyre::bail!(
+                    "The resumed conversation is outside the requested directory."
+                );
+            }
+        }
+        // A shared daemon may already have a subscriber on this thread and ignore
+        // resume overrides. Check before changing its permissions or releasing a prompt.
+        let check_provider = |response: &ThreadResumeResponse| -> Result<()> {
+            if let Some(expected) = expected_provider.as_deref()
+                && response.model_provider != expected
+            {
+                color_eyre::eyre::bail!(
+                    "Cannot resume this conversation with provider '{expected}': the background server is using '{}'. Close the other session and retry, or start a new conversation.",
+                    response.model_provider
+                );
+            }
+            Ok(())
+        };
+        check_provider(&response)?;
         if permission_overrides.confirm_preset
             && let Some(settings) =
                 crate::resume_permissions::initial_resume_update(&config, &response)?
@@ -322,6 +418,8 @@ impl AppServerSession {
                     },
                 })
                 .await?;
+            Self::validate_thread_response(&response.thread, thread_id)?;
+            check_provider(&response)?;
             if crate::resume_permissions::initial_resume_update(&config, &response)?.is_some() {
                 color_eyre::eyre::bail!(
                     "The server did not confirm the requested permissions for --approve-for-me."
@@ -346,9 +444,7 @@ impl AppServerSession {
         mut response: ThreadResumeResponse,
         scope: HistoryHydrationScope<'_>,
     ) -> Result<AppServerStartedThread> {
-        if let Some(subscribed) = &mut self.attachment_subscribed {
-            *subscribed = true;
-        }
+        Self::validate_thread_response(&response.thread, thread_id)?;
         self.hydrate_initial_thread_history(
             &mut response.thread,
             response.turns_backwards_cursor.clone(),
@@ -363,8 +459,10 @@ impl AppServerSession {
         let fork_parent_title = self
             .fork_parent_title_from_app_server(response.thread.forked_from_id.as_deref())
             .await;
+        let owner = self.thread_params_mode().settings_owner();
+        let convention = self.path_convention();
         let mut started =
-            started_thread_from_resume_response(response, local_settings, self.path_convention())
+            started_thread_from_resume_response(response, local_settings, owner, convention)
                 .await?;
         started.session.fork_parent_title = fork_parent_title;
         if self.task_tools_available(thread_id) {

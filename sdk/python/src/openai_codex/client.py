@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 import threading
 import uuid
@@ -9,7 +10,7 @@ from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Iterator, TypeVar
+from typing import Callable, Generator, Iterator, TypeVar
 
 from pydantic import BaseModel
 
@@ -96,8 +97,9 @@ def _params_dict(
 ) -> JsonObject:
     if params is None:
         return {}
-    if hasattr(params, "model_dump"):
-        dumped = params.model_dump(
+    model_dump = getattr(params, "model_dump", None)
+    if callable(model_dump):
+        dumped = model_dump(
             by_alias=True,
             exclude_none=True,
             mode="json",
@@ -111,26 +113,18 @@ def _params_dict(
 
 
 def _installed_codex_path() -> Path:
-    try:
-        from codex_cli_bin import bundled_codex_path
-    except ImportError as exc:
+    """Use the independently installed Lemex CLI; never download another runtime."""
+    executable = shutil.which("lemex")
+    if executable is None:
         raise FileNotFoundError(
-            "Unable to locate the pinned Codex runtime. Install the published SDK build "
-            f"with its {RUNTIME_PKG_NAME} dependency, or set CodexConfig.codex_bin "
-            "explicitly."
-        ) from exc
-
-    return bundled_codex_path()
+            "Lemex CLI was not found on PATH. Install @lemmy00/lemex, "
+            "or set CodexConfig.codex_bin to its absolute executable path."
+        )
+    return Path(executable).resolve()
 
 
 def _installed_codex_path_dirs() -> tuple[Path, ...]:
-    try:
-        from codex_cli_bin import bundled_path_dir
-    except (ImportError, AttributeError):
-        return ()
-
-    path_dir = bundled_path_dir()
-    return (path_dir,) if path_dir is not None else ()
+    return ()
 
 
 def _prepend_path_dirs(env: dict[str, str], path_dirs: tuple[Path, ...]) -> None:
@@ -180,7 +174,7 @@ def resolve_codex_bin(config: "CodexConfig", ops: CodexBinResolverOps) -> Path:
         codex_bin = Path(config.codex_bin)
         if not ops.path_exists(codex_bin):
             raise FileNotFoundError(
-                f"Codex binary not found at {codex_bin}. Set CodexConfig.codex_bin "
+                f"Lemex binary not found at {codex_bin}. Set CodexConfig.codex_bin "
                 "to a valid binary path."
             )
         return codex_bin
@@ -194,10 +188,10 @@ def _resolve_codex_bin(config: "CodexConfig") -> Path:
 
 @dataclass(slots=True)
 class CodexConfig:
-    """Configuration for launching and identifying the local Codex runtime.
+    """Configuration for launching and identifying the local Lemex runtime.
 
     Most callers can use ``Codex()`` without configuration. Set ``codex_bin``
-    only when intentionally using a specific local Codex executable.
+    only when intentionally using a specific local Lemex executable.
     """
 
     codex_bin: str | None = None
@@ -669,7 +663,7 @@ class CodexClient:
                     -32600,
                     f"thread has an active goal operation: {thread_id}",
                 )
-            payload = {
+            payload: JsonObject = {
                 **_params_dict(params),
                 "threadId": thread_id,
                 "input": self._normalize_input_items(input_items),
@@ -682,7 +676,7 @@ class CodexClient:
                 return started, subscription
 
     @contextmanager
-    def _thread_start_lock(self, thread_id: str) -> Iterator[None]:
+    def _thread_start_lock(self, thread_id: str) -> Generator[None, None, None]:
         with self._thread_start_locks_guard:
             entry = self._thread_start_locks.get(thread_id)
             if entry is None:
@@ -823,12 +817,12 @@ class CodexClient:
     def _normalize_input_items(
         self,
         input_items: list[JsonObject] | JsonObject | str,
-    ) -> list[JsonObject]:
+    ) -> list[JsonValue]:
         if isinstance(input_items, str):
             return [{"type": "text", "text": input_items}]
         if isinstance(input_items, dict):
             return [input_items]
-        return input_items
+        return list(input_items)
 
     def _default_approval_handler(self, method: str, params: JsonObject | None) -> JsonObject:
         """Accept approval requests when the caller did not provide a handler."""
@@ -841,11 +835,9 @@ class CodexClient:
     def _start_stderr_drain_thread(self) -> None:
         if self._proc is None or self._proc.stderr is None:
             return
+        stderr = self._proc.stderr
 
         def _drain() -> None:
-            stderr = self._proc.stderr
-            if stderr is None:
-                return
             for line in stderr:
                 self._stderr_lines.append(line.rstrip("\n"))
 

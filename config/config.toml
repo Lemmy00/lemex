@@ -1,5 +1,5 @@
 model_provider = "rcp"
-model = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+model = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
 model_catalog_json = "models.json"
 model_context_window = 240000
 model_auto_compact_token_limit = 220000

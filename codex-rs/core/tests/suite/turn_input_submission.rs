@@ -1,3 +1,4 @@
+use assert_matches::assert_matches;
 use codex_core::NotSubmittedReason;
 use codex_core::PromptCacheTtl;
 use codex_core::RecoverTurnRequest;
@@ -13,10 +14,15 @@ use codex_core::config::Constrained;
 use codex_core::context::ContextualUserFragment;
 use codex_core::context::InternalContextSource;
 use codex_core::context::InternalModelContextFragment;
+use codex_core::turn_milestones::AssistantText;
+use codex_core::turn_milestones::MilestoneSourceId;
+use codex_core::turn_milestones::MilestoneWatches;
+use codex_core::turn_milestones::TurnMilestoneWatches;
 use codex_extension_api::ExtensionData;
 use codex_extension_api::ExtensionDataInit;
 use codex_extension_api::ExtensionFuture;
 use codex_extension_api::ExtensionRegistryBuilder;
+use codex_extension_api::TurnItemContributor;
 use codex_extension_api::TurnLifecycleContributor;
 use codex_extension_api::TurnStartAdmission;
 use codex_features::Feature;
@@ -24,6 +30,8 @@ use codex_protocol::AgentPath;
 use codex_protocol::config_types::CollaborationMode;
 use codex_protocol::config_types::ModeKind;
 use codex_protocol::config_types::Settings;
+use codex_protocol::items::AgentMessageContent;
+use codex_protocol::items::FunctionCallOutputKind;
 use codex_protocol::items::TurnItem;
 use codex_protocol::protocol::AdditionalContextEntry;
 use codex_protocol::protocol::AdditionalContextKind;
@@ -52,6 +60,7 @@ use core_test_support::test_codex::local_request;
 use core_test_support::test_codex::test_codex;
 use core_test_support::wait_for_event;
 use core_test_support::wait_for_event_match;
+use core_test_support::wait_for_successful_turn;
 use pretty_assertions::assert_eq;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -64,6 +73,375 @@ use tokio::sync::Barrier;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
+
+#[tokio::test]
+async fn hosted_agent_message_without_parent_turn_has_unknown_predecessors() -> anyhow::Result<()> {
+    let server = responses::start_mock_server().await;
+    let response = responses::mount_sse_once(&server, responses::sse_completed("response")).await;
+    let test = test_codex()
+        .with_config(|config| config.model_provider.include_internal_metadata = true)
+        .build_with_auto_env(&server)
+        .await?;
+    let request = TurnInputRequest::new(TurnInput::InterAgentCommunication(
+        InterAgentCommunication::new(
+            AgentPath::try_from("/root/worker").expect("valid worker path"),
+            AgentPath::root(),
+            Vec::new(),
+            "Continue the work.".to_owned(),
+            /*trigger_turn*/ true,
+        ),
+    ));
+    test.codex.start_or_steer_turn(request).await?;
+    wait_for_successful_turn(&test.codex).await;
+    responses::assert_predecessors(
+        &response.single_request().body_json(),
+        /*expected*/ None,
+    )?;
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum FirstText {
+    Delta,
+    Seed,
+    ItemFlush,
+    ResponseFlush,
+}
+
+#[tokio::test]
+#[test_case(FirstText::Delta; "delta after native text in previous response")]
+#[test_case(FirstText::Seed; "seed without a delta")]
+#[test_case(FirstText::ItemFlush; "buffered until item completion")]
+#[test_case(FirstText::ResponseFlush; "buffered until response completion")]
+async fn host_observes_first_matching_text_milestone_at_publication(
+    publication: FirstText,
+) -> anyhow::Result<()> {
+    const BUFFERED: &str = "<oai-mem-"; // Partial citation buffered by the parser.
+    const NATIVE_ITEM: &str = "native-message";
+    let delta = matches!(publication, FirstText::Delta);
+    let seed = match publication {
+        FirstText::Delta => "skip",
+        FirstText::Seed => "visible",
+        FirstText::ItemFlush | FirstText::ResponseFlush => BUFFERED,
+    };
+    let added = responses::ev_message_item_added("message", seed);
+    let mut initial = Vec::new();
+    // The delta and response-flush cases first learn their response ID at completion.
+    if !matches!(publication, FirstText::Delta | FirstText::ResponseFlush) {
+        initial.push(ev_response_created("response"));
+    }
+    let completed = ev_completed("response");
+    let (matching, remaining) = match publication {
+        FirstText::Delta => {
+            initial.push(added);
+            (
+                vec![responses::ev_output_text_delta("visible")],
+                vec![
+                    responses::ev_output_text_delta("visible"),
+                    responses::ev_assistant_message("message", "skipvisiblevisible"),
+                    completed,
+                ],
+            )
+        }
+        FirstText::Seed => {
+            initial.push(responses::ev_message_item_added("first", "skip"));
+            (
+                vec![responses::ev_assistant_message("first", "skip"), added],
+                vec![responses::ev_assistant_message("message", seed), completed],
+            )
+        }
+        FirstText::ItemFlush => {
+            initial.push(added);
+            // Only the flushed delta qualifies.
+            let done = responses::ev_assistant_message("message", &format!("{BUFFERED}tail"));
+            (vec![done], vec![completed])
+        }
+        FirstText::ResponseFlush => {
+            initial.push(added);
+            (vec![completed], vec![])
+        }
+    };
+    let (publish, publication_gate) = oneshot::channel();
+    let (finish, finish_gate) = oneshot::channel();
+    let mut chunks = vec![
+        StreamingSseChunk {
+            gate: None,
+            body: responses::sse(initial),
+        },
+        StreamingSseChunk {
+            gate: Some(publication_gate),
+            body: responses::sse(matching),
+        },
+    ];
+    let response_open = !remaining.is_empty();
+    if response_open {
+        chunks.push(StreamingSseChunk {
+            gate: Some(finish_gate),
+            body: responses::sse(remaining),
+        });
+    }
+    let mut streams = Vec::new();
+    if delta {
+        // This assistant item is emitted by a native tool. Its text would match
+        // the predicate, and its response ID must never be used in the next round.
+        streams.push(vec![StreamingSseChunk {
+            gate: None,
+            body: responses::sse(vec![
+                ev_response_created("previous"),
+                responses::ev_function_call(
+                    NATIVE_ITEM,
+                    "send_message_to_user_async",
+                    r#"{"message":"visible"}"#,
+                ),
+                ev_completed("previous"),
+            ]),
+        }]);
+    }
+    streams.push(chunks);
+    let (server, _) = start_streaming_sse_server(streams).await;
+    let test = test_codex()
+        .with_config(move |config| {
+            assert!(config.features.enable(Feature::CriticalPathTiming).is_ok());
+            if delta {
+                assert!(
+                    config
+                        .features
+                        .enable(Feature::SendMessageToUserAsync)
+                        .is_ok()
+                );
+            }
+        })
+        .build_with_streaming_server(&server)
+        .await?;
+    let (observations, mut receiver) = mpsc::unbounded_channel();
+    let mut extensions = ExtensionDataInit::new();
+    extensions.insert(TurnMilestoneWatches::new(
+        MilestoneWatches {
+            assistant_text: Some(AssistantText::new(|candidate| {
+                matches!(candidate.text, "visible" | BUFFERED)
+            })),
+            direct_apps_tool_start: None,
+        },
+        move |observation| {
+            let _ = observations.send(observation);
+        },
+    ));
+    let TurnInputSubmission::Started { turn_id, .. } = test
+        .codex
+        .start_or_steer_turn(WithTurnExtensionData::new(
+            user_message_request("hello"),
+            extensions,
+        ))
+        .await?
+    else {
+        anyhow::bail!("input must start a turn");
+    };
+
+    if delta {
+        wait_for_event(&test.codex, |event| {
+            matches!(event, EventMsg::ItemCompleted(event)
+                if matches!(&event.item, TurnItem::AgentMessage(message) if message.id == NATIVE_ITEM))
+        })
+        .await;
+    }
+    let seeded_item_id = if matches!(publication, FirstText::Seed) {
+        "first"
+    } else {
+        "message"
+    };
+    wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::ItemStarted(event)
+            if matches!(&event.item, TurnItem::AgentMessage(message) if message.id == seeded_item_id))
+    })
+    .await;
+    assert!(receiver.try_recv().is_err());
+    let released_at = std::time::Instant::now();
+    publish.send(()).expect("publication gated");
+    let observation = timeout(Duration::from_secs(5), receiver.recv())
+        .await?
+        .expect("milestone at publication");
+    assert!(observation.cutoff >= released_at);
+    assert_eq!(observation.turn_id, turn_id);
+    assert_eq!(
+        observation.source,
+        MilestoneSourceId::AssistantText {
+            response_id: (!delta).then(|| "response".to_owned()),
+            item_id: "message".to_owned(),
+        }
+    );
+    assert!(observation.critical_path.durations().is_some());
+    if response_open {
+        finish.send(()).expect("response completion gated");
+    }
+    wait_for_successful_turn(&test.codex).await;
+    assert!(receiver.try_recv().is_err());
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum FinalizedText {
+    AfterEmptyStart,
+    Interrupted,
+    Contributed,
+    PlanMode,
+}
+
+#[derive(Default)]
+struct TestAssistantTextContributor {
+    completing: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl TurnLifecycleContributor for TestAssistantTextContributor {
+    fn on_item_completed<'a>(
+        &'a self,
+        _thread_store: &'a ExtensionData,
+        _turn_store: &'a ExtensionData,
+        item: &'a TurnItem,
+    ) -> ExtensionFuture<'a, ()> {
+        Box::pin(async move {
+            if matches!(item, TurnItem::AgentMessage(message) if message.id == "message") {
+                self.completing.notify_one();
+                self.release.notified().await;
+            }
+        })
+    }
+}
+
+impl TurnItemContributor for TestAssistantTextContributor {
+    fn contribute<'a>(
+        &'a self,
+        _thread_store: &'a ExtensionData,
+        _turn_store: &'a ExtensionData,
+        item: &'a mut TurnItem,
+    ) -> ExtensionFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            if let TurnItem::AgentMessage(message) = item {
+                message.content = vec![AgentMessageContent::Text {
+                    text: "visible".to_owned(),
+                }];
+            }
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+#[test_case(FinalizedText::AfterEmptyStart; "after empty start")]
+#[test_case(FinalizedText::Interrupted; "interrupted before publication")]
+#[test_case(FinalizedText::Contributed; "contributor replaces suppressed text")]
+#[test_case(FinalizedText::PlanMode; "plan content is excluded")]
+async fn host_observes_finalized_text_milestone(publication: FinalizedText) -> anyhow::Result<()> {
+    let plan_mode = matches!(publication, FinalizedText::PlanMode);
+    let contributed = matches!(publication, FinalizedText::Contributed);
+    let mut events = vec![ev_response_created("response")];
+    if plan_mode {
+        let plan = "<proposed_plan>\nraw text\n</proposed_plan>\n";
+        events.extend([
+            responses::ev_message_item_added("plan", plan),
+            responses::ev_assistant_message("plan", plan),
+        ]);
+    }
+    let (seed, finalized) = if contributed {
+        ("raw text", "raw text")
+    } else {
+        ("", "visible")
+    };
+    events.push(responses::ev_message_item_added("message", seed));
+    if contributed {
+        events.push(responses::ev_output_text_delta("raw text"));
+    }
+    events.extend([
+        responses::ev_assistant_message("message", finalized),
+        ev_completed("response"),
+    ]);
+    let server = responses::start_mock_server().await;
+    responses::mount_sse_once(&server, responses::sse(events)).await;
+    let contributor = Arc::new(TestAssistantTextContributor::default());
+    let mut registry = ExtensionRegistryBuilder::new();
+    registry.turn_lifecycle_contributor(contributor.clone());
+    if contributed {
+        registry.turn_item_contributor(contributor.clone());
+    }
+    let test = test_codex()
+        .with_extensions(Arc::new(registry.build()))
+        .build_with_auto_env(&server)
+        .await?;
+    let mut request = user_message_request("hello");
+    if plan_mode {
+        let mut collaboration_mode = test.codex.config_snapshot().await.collaboration_mode;
+        collaboration_mode.mode = ModeKind::Plan;
+        request = request.with_thread_settings(ThreadSettingsOverrides {
+            collaboration_mode: Some(collaboration_mode),
+            ..Default::default()
+        });
+    }
+    let (texts, mut candidates) = mpsc::unbounded_channel();
+    let (observations, mut receiver) = mpsc::unbounded_channel();
+    let mut extensions = ExtensionDataInit::new();
+    extensions.insert(TurnMilestoneWatches::new(
+        MilestoneWatches {
+            assistant_text: Some(AssistantText::new(move |candidate| {
+                let _ = texts.send(candidate.text.to_owned());
+                candidate.text == "visible"
+            })),
+            direct_apps_tool_start: None,
+        },
+        move |observation| {
+            let _ = observations.send(observation);
+        },
+    ));
+    let TurnInputSubmission::Started { turn_id, .. } = test
+        .codex
+        .start_or_steer_turn(WithTurnExtensionData::new(request, extensions))
+        .await?
+    else {
+        anyhow::bail!("input must start a turn");
+    };
+
+    timeout(Duration::from_secs(5), contributor.completing.notified()).await?;
+    if !contributed {
+        assert!(receiver.try_recv().is_err(), "completion is still blocked");
+    }
+    if matches!(publication, FinalizedText::Interrupted) {
+        test.codex.submit(Op::Interrupt).await?;
+        wait_for_event(&test.codex, |event| {
+            matches!(event, EventMsg::TurnAborted(_))
+        })
+        .await;
+        assert!(receiver.try_recv().is_err());
+        return Ok(());
+    }
+    let released_at = std::time::Instant::now();
+    contributor.release.notify_one();
+    wait_for_event(&test.codex, |event| {
+        let item = match event {
+            EventMsg::ItemStarted(event) if contributed => &event.item,
+            EventMsg::ItemCompleted(event) if !contributed => &event.item,
+            _ => return false,
+        };
+        matches!(item, TurnItem::AgentMessage(message) if matches!(
+            message.content.as_slice(), [AgentMessageContent::Text { text }] if text == "visible"
+        ))
+    })
+    .await;
+    let observation = timeout(Duration::from_secs(5), receiver.recv())
+        .await?
+        .expect("published text");
+    assert_eq!(candidates.try_recv()?, "visible");
+    assert_eq!(observation.cutoff < released_at, contributed);
+    assert_eq!(observation.turn_id, turn_id);
+    assert_eq!(
+        observation.source,
+        MilestoneSourceId::AssistantText {
+            response_id: Some("response".to_owned()),
+            item_id: "message".to_owned(),
+        }
+    );
+    wait_for_successful_turn(&test.codex).await;
+    assert!(receiver.try_recv().is_err());
+    Ok(())
+}
 
 #[tokio::test]
 async fn host_prompt_cache_ttl_applies_only_to_the_started_turn() -> anyhow::Result<()> {
@@ -146,17 +524,15 @@ async fn turn_extension_data_is_captured_for_automatic_turns() -> anyhow::Result
     );
     let mut next = ExtensionDataInit::new();
     next.insert("next".to_owned());
-    assert_eq!(
+    assert_matches!(
         thread
             .start_or_steer_turn(WithTurnExtensionData::new(
                 user_message_request("steer"),
                 next
             ))
             .await?,
-        TurnInputSubmission::Steered {
-            root_turn_id: turn_id.clone(),
-            turn_id: turn_id.clone()
-        }
+        TurnInputSubmission::Steered { turn_id: actual, root_turn_id: root, user_item_uuid: Some(_) }
+            if actual == turn_id && root == turn_id
     );
     let mut rejected = ExtensionDataInit::new();
     rejected.insert("rejected".to_owned());
@@ -247,8 +623,11 @@ async fn turn_extension_data_is_captured_for_automatic_turns() -> anyhow::Result
     Ok(())
 }
 
-#[derive(Debug)]
-struct TestAdmission(AtomicBool, tokio::sync::watch::Sender<()>);
+#[derive(Debug, Default)]
+pub(super) struct TestAdmission(
+    pub(super) AtomicBool,
+    pub(super) tokio::sync::watch::Sender<()>,
+);
 
 impl TurnStartAdmission for TestAdmission {
     fn admit_turn_start(&self) -> Option<Box<dyn Send>> {
@@ -474,11 +853,11 @@ async fn host_drain_allows_spawned_agent_input_but_not_automatic_work() -> anyho
         TurnInputSubmission::Started { .. }
     ));
     wait_for_event(&child, |event| matches!(event, EventMsg::TurnComplete(_))).await;
-    assert!(
-        response
-            .single_request()
-            .body_contains_text("delegated input")
-    );
+    let request = response.single_request();
+    assert!(request.body_contains_text("delegated input"));
+    let metadata = responses::canonical_turn_metadata(&request.body_json())?;
+    assert!(metadata.get("sampling_request_id").is_some());
+    assert!(metadata.get("predecessor_response_ids").is_none());
     Ok(())
 }
 
@@ -803,6 +1182,7 @@ async fn recover_turn_if_idle_preserves_id_and_resumes_plan_mode() {
     assert_eq!(
         submission,
         StartIfIdleSubmission::Started {
+            user_item_uuid: None,
             root_turn_id: turn_id.to_string(),
             turn_id: turn_id.to_string()
         }
@@ -848,9 +1228,9 @@ async fn recover_turn_if_idle_preserves_id_and_resumes_plan_mode() {
 }
 
 #[derive(Default)]
-struct RecoveryLifecycleBarrier {
-    block_next: AtomicBool,
-    entered: tokio::sync::Notify,
+pub(super) struct RecoveryLifecycleBarrier {
+    pub(super) block_next: AtomicBool,
+    pub(super) entered: tokio::sync::Notify,
     block_stop: AtomicBool,
     stop_entered: tokio::sync::Notify,
     release_stop: tokio::sync::Notify,
@@ -913,7 +1293,9 @@ async fn recovery_preserves_durable_turn_attribution(
     let barrier = Arc::new(RecoveryLifecycleBarrier::default());
     let mut extensions = ExtensionRegistryBuilder::new();
     extensions.turn_lifecycle_contributor(barrier.clone());
-    let mut builder = test_codex().with_extensions(Arc::new(extensions.build()));
+    let mut builder = test_codex()
+        .with_extensions(Arc::new(extensions.build()))
+        .with_config(|config| config.model_provider.include_internal_metadata = true);
     let mut test = builder.build_with_auto_env(&server).await?;
     barrier.block_stop.store(
         matches!(pause, RecoveryPause::AfterLateCompletion),
@@ -938,32 +1320,31 @@ async fn recovery_preserves_durable_turn_attribution(
         })
         .await;
     }
-    let request_received = Arc::new(tokio::sync::Notify::new());
-    if matches!(pause, RecoveryPause::BeforeContext) {
+    let initial = if matches!(pause, RecoveryPause::BeforeContext) {
         barrier.block_next.store(true, Ordering::SeqCst);
+        None
     } else {
-        let notify = Arc::clone(&request_received);
-        responses::mount_response_once_match(
-            &server,
-            move |_: &wiremock::Request| {
-                notify.notify_one();
-                true
-            },
-            responses::sse_response(responses::sse_completed("initial"))
-                .set_delay(Duration::from_secs(/*secs*/ 60)),
+        Some(
+            responses::mount_response_once(
+                &server,
+                responses::sse_response(responses::sse_completed("initial"))
+                    .set_delay(Duration::from_secs(/*secs*/ 60)),
+            )
+            .await,
         )
-        .await;
-    }
+    };
     let parent = trigger.map(|_| "parent-turn");
     let initiating_agent_path =
         parent.map(|_| AgentPath::root().join("requester").expect("requester path"));
     let root = "root-turn";
+    let client_turn_id = (!matches!(pause, RecoveryPause::LegacyRollout)).then_some("caller-turn");
     let request = if trigger == Some("automation") {
         TurnInputRequest::user_input(Vec::new())
     } else {
         user_message_request("recover this work")
     };
     let request = request.on_start(TurnStartOptions {
+        client_turn_id: client_turn_id.map(str::to_owned),
         turn_trigger: trigger.map(str::to_owned),
         parent_turn_id: parent.map(str::to_owned),
         root_turn_id: Some(root.to_owned()),
@@ -986,10 +1367,10 @@ async fn recovery_preserves_durable_turn_attribution(
         turn_id
     };
     timeout(Duration::from_secs(/*secs*/ 10), async {
-        if matches!(pause, RecoveryPause::BeforeContext) {
-            barrier.entered.notified().await;
+        if let Some(initial) = initial {
+            initial.wait_for_request(/*index*/ 0).await;
         } else {
-            request_received.notified().await;
+            barrier.entered.notified().await;
         }
     })
     .await?;
@@ -1030,13 +1411,8 @@ async fn recovery_preserves_durable_turn_attribution(
             std::fs::write(&rollout_path, legacy_rollout)?;
         }
         server = responses::start_mock_server().await;
-        let notify = Arc::clone(&request_received);
-        let response = responses::mount_response_once_match(
+        let response = responses::mount_response_once(
             &server,
-            move |_: &wiremock::Request| {
-                notify.notify_one();
-                true
-            },
             responses::sse_response(responses::sse_completed("recovered"))
                 .set_delay(Duration::from_secs(/*secs*/ 60)),
         )
@@ -1058,38 +1434,40 @@ async fn recovery_preserves_durable_turn_attribution(
                 })
                 .await?,
             StartIfIdleSubmission::Started {
+                user_item_uuid: None,
                 root_turn_id: root.to_owned(),
                 turn_id: turn_id.clone()
             },
         );
-        let attribution = wait_for_event_match(&test.codex, |event| match event {
-            EventMsg::TurnStarted(event) if event.turn_id == turn_id => {
-                Some(event.turn_attribution.clone())
-            }
+        let started = wait_for_event_match(&test.codex, |event| match event {
+            EventMsg::TurnStarted(event) if event.turn_id == turn_id => Some(event.clone()),
             _ => None,
         })
         .await;
+        assert_eq!(started.client_turn_id.as_deref(), client_turn_id);
         assert_eq!(
-            attribution,
+            started.turn_attribution,
             Some(TurnAttribution {
                 turn_id: turn_id.clone(),
+                client_turn_id: client_turn_id.map(str::to_owned),
                 turn_trigger: trigger.map(str::to_owned),
                 parent_turn_id: parent.map(str::to_owned),
                 root_turn_id: Some(root.to_owned()),
                 initiating_agent_path: initiating_agent_path.clone(),
             }),
         );
-        timeout(
+        let request = timeout(
             Duration::from_secs(/*secs*/ 10),
-            request_received.notified(),
+            response.wait_for_request(/*index*/ 0),
         )
         .await?;
-        let request = response.single_request();
+        responses::assert_predecessors(&request.body_json(), /*expected*/ None)?;
         let metadata: Value = serde_json::from_str(
             &request
                 .header("x-codex-turn-metadata")
                 .expect("turn metadata"),
         )?;
+        assert_eq!(metadata.get("client_turn_id"), None);
         assert_eq!(
             (
                 metadata["turn_id"].as_str(),
@@ -1108,8 +1486,12 @@ async fn recovery_preserves_durable_turn_attribution(
     })
     .await;
     assert_eq!(
-        (aborted.turn_id.as_deref(), aborted.root_turn_id.as_deref()),
-        (Some(turn_id.as_str()), Some(root)),
+        (
+            aborted.turn_id.as_deref(),
+            aborted.root_turn_id.as_deref(),
+            aborted.client_turn_id.as_deref(),
+        ),
+        (Some(turn_id.as_str()), Some(root), client_turn_id),
     );
     if trigger != Some("automation") {
         return Ok(());
@@ -1133,6 +1515,14 @@ async fn recovery_preserves_durable_turn_attribution(
     else {
         panic!("expected a new turn");
     };
+    let next_attribution = wait_for_event_match(&test.codex, |event| match event {
+        EventMsg::TurnStarted(event) if event.turn_id == next_turn_id => {
+            event.turn_attribution.clone()
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(next_attribution.client_turn_id, None);
     wait_for_event(&test.codex, |event| {
         matches!(event, EventMsg::TurnComplete(_))
     })
@@ -1164,6 +1554,7 @@ async fn continue_turn_if_idle_starts_new_turn_with_internal_input() {
         .with_model("gpt-5.6-sol")
         .with_extensions(Arc::new(extensions.build()))
         .with_config(|config| {
+            config.model_provider.include_internal_metadata = true;
             config
                 .features
                 .enable(codex_features::Feature::FastMode)
@@ -1210,6 +1601,7 @@ async fn continue_turn_if_idle_starts_new_turn_with_internal_input() {
                     ),
                 )]))
                 .on_start(TurnStartOptions {
+                    client_turn_id: Some("caller-turn".to_string()),
                     final_output_json_schema: Some(schema.clone()),
                     service_tier: Some("priority".to_string()),
                     root_turn_id: Some("originating-turn".to_string()),
@@ -1222,13 +1614,28 @@ async fn continue_turn_if_idle_starts_new_turn_with_internal_input() {
     let TurnInputSubmission::Started { turn_id, .. } = submission else {
         panic!("continuation did not start")
     };
+    let mut saw_start = false;
     wait_for_event(&test.codex, |event| {
+        if let EventMsg::TurnStarted(event) = event
+            && event.turn_id == turn_id
+        {
+            saw_start = true;
+            assert_eq!(
+                event
+                    .turn_attribution
+                    .as_ref()
+                    .expect("regular turn attribution")
+                    .client_turn_id,
+                None,
+            );
+        }
         assert!(!matches!(event, EventMsg::UserMessage(_)));
         assert!(!matches!(event, EventMsg::ItemCompleted(event)
             if matches!(event.item, codex_protocol::items::TurnItem::UserMessage(_))));
         matches!(event, EventMsg::TurnComplete(_))
     })
     .await;
+    assert!(saw_start);
     ThreadIdle::wait(&test.codex).await;
     let request = mock.single_request();
     assert!(request.has_content_kinds(&["daemon_recovery.internal_context"]));
@@ -1246,6 +1653,7 @@ async fn continue_turn_if_idle_starts_new_turn_with_internal_input() {
     .unwrap();
     assert_eq!(metadata["root_turn_id"], "originating-turn");
     let body = request.body_json();
+    responses::assert_predecessors(&body, Some(&[])).unwrap();
     assert_eq!(body["text"]["format"]["schema"], schema);
     assert_eq!(body["service_tier"], "priority");
     // The continuation has completed, but the saved previous ID is still stale.
@@ -1361,7 +1769,10 @@ async fn turn_input_submission_reports_started_and_steered_for_concurrent_submis
             "test".into(),
             Value::from(format!("extension-test-marker:{text}")),
         );
-        request
+        request.on_start(TurnStartOptions {
+            client_turn_id: Some(format!("caller-turn:{text}")),
+            ..Default::default()
+        })
     };
     let first_submission = tokio::spawn({
         let codex = Arc::clone(&codex);
@@ -1427,10 +1838,26 @@ async fn turn_input_submission_reports_started_and_steered_for_concurrent_submis
         };
     assert_eq!(started_turn_id, steered_turn_id);
 
-    wait_for_event(codex.as_ref(), |event| {
-        matches!(event, EventMsg::TurnComplete(_))
+    let attribution = wait_for_event_match(codex.as_ref(), |event| match event {
+        EventMsg::TurnStarted(event) if &event.turn_id == started_turn_id => {
+            event.turn_attribution.clone()
+        }
+        _ => None,
     })
     .await;
+    let completed_client_turn_id = wait_for_event_match(codex.as_ref(), |event| match event {
+        EventMsg::TurnComplete(event) if &event.turn_id == started_turn_id => {
+            Some(event.client_turn_id.clone())
+        }
+        _ => None,
+    })
+    .await;
+    let client_turn_id = format!("caller-turn:{started_message}");
+    assert_eq!(
+        attribution.client_turn_id.as_deref(),
+        Some(client_turn_id.as_str())
+    );
+    assert_eq!(completed_client_turn_id, Some(client_turn_id));
 
     let requests = server.requests().await;
     assert_eq!(requests.len(), 2);
@@ -1525,12 +1952,10 @@ async fn turn_input_submission_applies_thread_settings_only_after_accepted_input
         )
         .await
         .expect("persistent settings should not reject a steer");
-    assert_eq!(
+    assert_matches!(
         steered,
-        TurnInputSubmission::Steered {
-            root_turn_id: turn_id.clone(),
-            turn_id
-        }
+        TurnInputSubmission::Steered { turn_id: actual, root_turn_id: root, user_item_uuid: Some(_) }
+            if actual == turn_id && root == turn_id
     );
     assert_eq!(
         codex.config_snapshot().await.approval_policy,
@@ -1672,12 +2097,10 @@ async fn start_or_steer_turn_requires_matching_active_output_schema() {
         )
         .await
         .expect("matching schema should steer");
-    assert_eq!(
+    assert_matches!(
         steered,
-        TurnInputSubmission::Steered {
-            root_turn_id: turn_id.clone(),
-            turn_id
-        }
+        TurnInputSubmission::Steered { turn_id: actual, root_turn_id: root, user_item_uuid: Some(_) }
+            if actual == turn_id && root == turn_id
     );
 
     release_response
@@ -1719,9 +2142,15 @@ async fn sampling_is_ready_for_daemon_recovery(
         builder = builder.with_exec_server_url(&remote.websocket_url);
     }
     let test = builder.build_with_streaming_server(&server).await?;
+    let client_turn_id = "caller:daemon-turn/01";
     let StartIfIdleSubmission::Started { turn_id, .. } = test
         .codex
-        .start_turn_if_idle(TurnInputRequest::user_input(input))
+        .start_turn_if_idle(
+            TurnInputRequest::user_input(input).on_start(TurnStartOptions {
+                client_turn_id: Some(client_turn_id.to_owned()),
+                ..Default::default()
+            }),
+        )
         .await?
     else {
         panic!("sampling should start");
@@ -1733,8 +2162,8 @@ async fn sampling_is_ready_for_daemon_recovery(
     .await?;
     let active = test.codex.interrupted_turn().await;
     assert_eq!(
-        active.map(|(id, _, _)| id),
-        (executor == "local").then_some(turn_id)
+        active.map(|(id, options, _)| (id, options.client_turn_id)),
+        (executor == "local").then_some((turn_id, Some(client_turn_id.to_owned())))
     );
     release.send(()).expect("sampling is waiting");
     wait_for_event(&test.codex, |event| {
@@ -1826,7 +2255,7 @@ async fn daemon_recovery_includes_local_environment_that_finished_starting() -> 
     Ok(())
 }
 
-/// Retention follows accepted outputs through idle submission, steering, and rollout storage.
+/// Retention and output kind follow each output through submission, steering, and storage.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tool_output_retention_is_submission_metadata() -> anyhow::Result<()> {
     let (release, gate) = oneshot::channel();
@@ -1851,7 +2280,11 @@ async fn tool_output_retention_is_submission_metadata() -> anyhow::Result<()> {
         .with_extensions(Arc::new(extensions.build()))
         .build_with_streaming_server(&server)
         .await?;
-    for (name, retain) in [("started", true), ("steered", true), ("ordinary", false)] {
+    for (name, retain, kind) in [
+        ("started", true, Some(FunctionCallOutputKind::Delegation)),
+        ("steered", true, Some(FunctionCallOutputKind::ToolResult)),
+        ("ordinary", false, None),
+    ] {
         let item = serde_json::from_value(serde_json::json!({
             "type": "function_call_output", "name": name,
             "namespace": "example", "output": "Inspect the failing tests.",
@@ -1859,7 +2292,7 @@ async fn tool_output_retention_is_submission_metadata() -> anyhow::Result<()> {
         let input = if retain {
             TurnInput::AnnotatedResponseItem(AnnotatedResponseItem {
                 item,
-                annotations: ResponseItemAnnotations { retain },
+                annotations: ResponseItemAnnotations { retain, kind },
             })
         } else {
             TurnInput::ResponseItem(item)
@@ -1886,7 +2319,10 @@ async fn tool_output_retention_is_submission_metadata() -> anyhow::Result<()> {
             "type": "function_call_output", "name": "idle",
             "namespace": "example", "output": "Report your findings.",
         }))?,
-        annotations: ResponseItemAnnotations { retain: true },
+        annotations: ResponseItemAnnotations {
+            retain: true,
+            kind: Some(FunctionCallOutputKind::Automation),
+        },
     }));
     assert!(matches!(
         test.codex.start_turn_if_idle(request).await?,
@@ -1926,10 +2362,36 @@ async fn tool_output_retention_is_submission_metadata() -> anyhow::Result<()> {
             ("idle", true)
         ]
     );
+    let output_kinds = history
+        .get_rollout_items()
+        .iter()
+        .filter_map(|item| {
+            let EventMsg::ItemCompleted(event) = item.event_msg()? else {
+                return None;
+            };
+            let TurnItem::FunctionCallOutput(output) = &event.item else {
+                return None;
+            };
+            Some((output.name.as_str(), output.kind, output.is_steer))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        output_kinds,
+        vec![
+            ("started", Some(FunctionCallOutputKind::Delegation), false),
+            ("steered", Some(FunctionCallOutputKind::ToolResult), true),
+            ("ordinary", None, true),
+            ("idle", Some(FunctionCallOutputKind::Automation), false),
+        ]
+    );
     for request in server.requests().await {
         let body: Value = serde_json::from_slice(&request)?;
         for item in body["input"].as_array().unwrap() {
             assert!(item.get("retain").is_none());
+            if item["type"] == "function_call_output" {
+                assert!(item.get("kind").is_none());
+            }
+            assert!(item.get("is_steer").is_none());
             assert!(item.get("client_authored").is_none());
         }
     }

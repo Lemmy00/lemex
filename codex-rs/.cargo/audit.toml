@@ -13,11 +13,15 @@ ignore = [
     "RUSTSEC-2025-0141", # bincode via syntect; remove when syntect drops or updates it
     # Reviewed 2026-10-20.
     "RUSTSEC-2026-0374", # basic-toml 0.1.10 via i18n-config/i18n-embed-fl under age 0.12.1 in codex-secrets; no patched release; remove when age's localization dependencies migrate off basic-toml
-    # Temporary release-owner exception approved 2026-10-25; dependency path reviewed 2026-11-27.
+    # Temporary release-owner exception approved 2026-10-25; dependency path reviewed 2026-12-25.
     # Accepted timing side-channel risk in crypto-bigint 0.5.5 through elliptic-curve 0.13.
-    # Remove when age/hpke, aws-config, rtc and user-verification can use patched >=0.7.6;
-    # Review before each release; next scheduled review 2026-12-11. See docs/npm-release.md.
+    # Remove when age/hpke, aws-config, rtc and user-verification can use patched >=0.7.9;
+    # Review before each release; next scheduled review 2027-01-08. See docs/npm-release.md.
     "RUSTSEC-2026-0387",
+    # Dalek 4.1.3: affected backend requires nightly; all four native packages use
+    # stable 1.99.1. verify_lemex_release_toolchains.py enforces the mitigation.
+    # Reassess on any pin/toolchain change; remove after parent upgrades to >=5.1.0.
+    "RUSTSEC-2026-0620",
     "RUSTSEC-2026-0441", # pin-utils 0.1.0 via AWS Smithy and loom under tokio-graceful; unmaintained with no patched release; remove when these paths drop pin-utils
     "RUSTSEC-2026-0543", # chrono maintenance notice; remove after workspace timestamp handling and sqlx drop chrono
 ]

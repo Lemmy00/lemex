@@ -6,10 +6,9 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use crate::ModelFacingId;
-use crate::ModelIdKind;
 
 /// An ID assigned to an executor by the client.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct RegisteredEnvironmentId(String);
 
@@ -30,23 +29,32 @@ impl fmt::Display for RegisteredEnvironmentId {
 }
 
 /// The environment namespace supplies the prefix when this value is displayed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct ModelEnvironmentId(u64);
+
+impl ModelEnvironmentId {
+    pub const PREFIX: &'static str = "env";
+}
 
 impl fmt::Display for ModelEnvironmentId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{}{}",
-            RegisteredEnvironmentId::PREFIX,
-            crate::padded_digits(self.0)
-        )
+        write!(f, "{}{}", Self::PREFIX, crate::padded_digits(self.0))
     }
 }
 
-impl ModelIdKind for RegisteredEnvironmentId {
-    const PREFIX: &'static str = "env";
-    type Alias = ModelEnvironmentId;
+impl std::str::FromStr for ModelEnvironmentId {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let invalid = "expected a model environment name such as env731";
+        let digits = value.get(Self::PREFIX.len()..).ok_or(invalid)?;
+        let id = Self(digits.parse().map_err(|_| invalid)?);
+        if !value.eq_ignore_ascii_case(&id.to_string()) {
+            return Err(invalid);
+        }
+        Ok(id)
+    }
 }
 
 impl From<ModelFacingId> for ModelEnvironmentId {

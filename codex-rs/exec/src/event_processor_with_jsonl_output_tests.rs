@@ -1,24 +1,26 @@
 use super::*;
+use codex_app_server_protocol::ThreadItemPayload as ThreadItem;
 use pretty_assertions::assert_eq;
 use serde_json::json;
 use tempfile::tempdir;
 
 fn started(item: ThreadItem) -> ServerNotification {
-    ServerNotification::ItemStarted(codex_app_server_protocol::ItemStartedNotification {
+    ServerNotification::ItemStarted(codex_app_server_protocol::ItemStartedNotification::new(
+        "thread-1".into(),
+        "turn-1".into(),
         item,
-        thread_id: "thread-1".to_string(),
-        turn_id: "turn-1".to_string(),
-        started_at_ms: 0,
-    })
+        0,
+    ))
 }
 
 fn completed(item: ThreadItem) -> ServerNotification {
-    ServerNotification::ItemCompleted(codex_app_server_protocol::ItemCompletedNotification {
+    ServerNotification::ItemCompleted(codex_app_server_protocol::ItemCompletedNotification::new(
+        "thread-1".into(),
+        "turn-1".into(),
         item,
-        thread_id: "thread-1".to_string(),
-        turn_id: "turn-1".to_string(),
-        completed_at_ms: 0,
-    })
+        None,
+        0,
+    ))
 }
 
 fn summary_delta(id: &str, index: i64, delta: &str) -> ServerNotification {
@@ -183,12 +185,15 @@ fn multipart_reasoning_deltas_join_to_completed_fields() {
 fn agent_message_deltas_share_start_and_completion_id() {
     let mut processor = EventProcessorWithJsonOutput::new(None);
     let item = |text: &str| ThreadItem::AgentMessage {
+        moderation: None,
         id: "message-1".to_string(),
         text: text.to_string(),
         phase: None,
         memory_citation: None,
         delivery: None,
         questions: None,
+        file_environment: None,
+        intelligent_ui: None,
     };
     let beginning = serialized(processor.collect_thread_events(started(item(""))));
     let mut output = String::new();
@@ -200,6 +205,7 @@ fn agent_message_deltas_share_start_and_completion_id() {
                     turn_id: "turn-1".to_string(),
                     item_id: "message-1".to_string(),
                     delta: delta.to_string(),
+                    delta_encoded: None,
                 },
             ),
         ));
@@ -292,6 +298,7 @@ fn failed_turn_does_not_overwrite_output_last_message_file() {
             "thread-1".to_string(),
             "turn-1".to_string(),
             ThreadItemPayload::AgentMessage {
+                file_environment: None,
                 moderation: None,
                 id: "msg-1".to_string(),
                 text: "partial answer".to_string(),
@@ -299,6 +306,7 @@ fn failed_turn_does_not_overwrite_output_last_message_file() {
                 memory_citation: None,
                 delivery: None,
                 questions: None,
+                intelligent_ui: None,
             },
             /*started_at_ms*/ None,
             /*completed_at_ms*/ 0,
@@ -313,6 +321,7 @@ fn failed_turn_does_not_overwrite_output_last_message_file() {
             thread_id: "thread-1".to_string(),
             turn: codex_app_server_protocol::Turn {
                 id: "turn-1".to_string(),
+                client_turn_id: None,
                 root_turn_id: None,
                 items_view: codex_app_server_protocol::TurnItemsView::Full,
                 items: Vec::new(),
@@ -361,11 +370,94 @@ fn runtime_warning_emits_a_non_fatal_error_item() {
                     id: "item_0".to_string(),
                     details: ThreadItemDetails::Error(ErrorItem {
                         message: "invalid global instructions".to_string(),
+                        severity: Some(ErrorSeverity::Warning),
                     }),
                 },
             })],
             status: CodexStatus::Running,
         }
+    );
+}
+
+#[test]
+fn raw_events_fill_gaps_without_duplicating_typed_items() {
+    let mut processor = EventProcessorWithJsonOutput::new(/*last_message_path*/ None);
+    let image = json!({"type": "imageView", "id": "view", "path": "image.png"});
+    let dynamic = json!({
+        "type": "dynamicToolCall", "id": "dyn", "tool": "exec", "arguments": {}, "status": "inProgress",
+    });
+    let call =
+        |id, name| json!({"type": "function_call", "call_id": id, "name": name, "arguments": "{}"});
+    let result =
+        |id| json!({"type": "function_call_output", "call_id": id, "output": "private result"});
+    let message = json!({"type": "agentMessage", "id": "async", "text": "Update"});
+    let search = json!({"type": "tool_search_call", "execution": "server", "call_id": null, "arguments": {}});
+    let pending_search = json!({"type": "tool_search_call", "execution": "client", "call_id": "shell", "arguments": {}});
+    let shell = json!({
+        "type": "local_shell_call", "call_id": "shell", "status": "in_progress",
+        "action": {"type": "exec", "command": ["echo", "private"]},
+    });
+    let activity = |id, kind| {
+        json!({
+            "type": "subAgentActivity", "id": id, "kind": kind,
+            "agentThreadId": "child", "agentPath": "/root/child",
+        })
+    };
+    let mut events = Vec::new();
+    for (method, item) in [
+        ("rawResponseItem/completed", call("view", "view_image")),
+        ("item/started", image.clone()),
+        ("item/completed", image),
+        ("rawResponseItem/completed", result("view")),
+        ("rawResponseItem/completed", pending_search),
+        ("rawResponseItem/completed", shell),
+        ("rawResponseItem/completed", call("z", "first")),
+        ("rawResponseItem/completed", search),
+        ("rawResponseItem/completed", result("shell")),
+        ("rawResponseItem/completed", call("dyn", "exec")),
+        ("item/started", dynamic),
+        ("rawResponseItem/completed", call("a", "second")),
+        ("rawResponseItem/completed", call("msg", "send_message")),
+        ("item/completed", activity("msg", "interacted")),
+        ("item/completed", activity("done", "completed")),
+        (
+            "rawResponseItem/completed",
+            call("async", "send_message_to_user_async"),
+        ),
+        ("item/started", message.clone()),
+        ("item/completed", message),
+        ("rawResponseItem/completed", result("async")),
+    ] {
+        let notification = serde_json::from_value(json!({
+            "method": method,
+            "params": {"threadId": "t", "turnId": "u", "item": item, "startedAtMs": 1, "completedAtMs": 2},
+        })).unwrap();
+        events.extend(processor.collect_thread_events(notification).events);
+    }
+    let interrupted = serde_json::from_value(json!({
+        "method": "turn/completed",
+        "params": {"threadId": "t", "turn": {"id": "u", "items": [], "status": "interrupted"}},
+    }))
+    .unwrap();
+    events.extend(processor.collect_thread_events(interrupted).events);
+    let item = json!({"id": "item_0", "type": "tool_call", "tool": "view_image"});
+    assert_eq!(
+        json!(events),
+        json!([
+            {"type": "item.started", "item": item},
+            {"type": "item.completed", "item": item},
+            {"type": "item.completed", "item": {"id": "item_1", "type": "tool_call", "tool": "tool_search"}},
+            {"type": "item.completed", "item": {"id": "item_2", "type": "tool_call", "tool": "local_shell"}},
+            {"type": "item.started", "item": {"id": "item_3", "type": "tool_call", "tool": "exec"}},
+            {"type": "item.completed", "item": {"id": "item_4", "type": "sub_agent_activity", "kind": "interacted"}},
+            {"type": "item.completed", "item": {"id": "item_5", "type": "sub_agent_activity", "kind": "completed"}},
+            {"type": "item.started", "item": {"id": "item_6", "type": "agent_message", "text": "Update"}},
+            {"type": "item.completed", "item": {"id": "item_6", "type": "agent_message", "text": "Update"}},
+            {"type": "item.completed", "item": {"id": "item_7", "type": "tool_call", "tool": "send_message_to_user_async"}},
+            {"type": "item.started", "item": {"id": "item_8", "type": "tool_call", "tool": "tool_search"}},
+            {"type": "item.started", "item": {"id": "item_9", "type": "tool_call", "tool": "first"}},
+            {"type": "item.started", "item": {"id": "item_10", "type": "tool_call", "tool": "second"}},
+        ])
     );
 }
 
@@ -423,4 +515,38 @@ fn mcp_tool_call_result_preserves_meta_in_jsonl_event() {
         json!({"raw_messages": [{"ref_id": "turn0search0"}]})
     );
     assert!(serialized["item"]["result"].get("meta").is_none());
+}
+
+#[test]
+fn text_items_keep_distinct_ids_when_native_ids_overlap() {
+    let mut processor = EventProcessorWithJsonOutput::new(None);
+    let reasoning = ThreadItem::Reasoning {
+        id: "shared-native-id".into(),
+        summary: vec!["Summary".into()],
+        content: vec![],
+    };
+    let message = ThreadItem::AgentMessage {
+        moderation: None,
+        id: "shared-native-id".into(),
+        text: "Answer".into(),
+        phase: None,
+        memory_citation: None,
+        delivery: None,
+        questions: None,
+        file_environment: None,
+        intelligent_ui: None,
+    };
+    let reasoning_start = serialized(processor.collect_thread_events(started(reasoning.clone())));
+    let message_start = serialized(processor.collect_thread_events(started(message.clone())));
+    let reasoning_end = serialized(processor.collect_thread_events(completed(reasoning)));
+    let message_end = serialized(processor.collect_thread_events(completed(message)));
+    assert_ne!(
+        reasoning_start[0]["item"]["id"],
+        message_start[0]["item"]["id"]
+    );
+    assert_eq!(
+        reasoning_start[0]["item"]["id"],
+        reasoning_end[0]["item"]["id"]
+    );
+    assert_eq!(message_start[0]["item"]["id"], message_end[0]["item"]["id"]);
 }

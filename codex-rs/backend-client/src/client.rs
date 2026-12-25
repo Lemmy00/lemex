@@ -1,11 +1,8 @@
 use crate::types::AccountsCheckResponse;
-use crate::types::CodeTaskDetailsResponse;
 use crate::types::CodexUserSettingsResponse;
 use crate::types::ConfigBundleResponse;
-use crate::types::PaginatedListTaskListItem;
 use crate::types::RateLimitReachedKind as BackendRateLimitReachedKind;
 use crate::types::RateLimitStatusPayload;
-use crate::types::TurnAttemptsSiblingTurnsResponse;
 use anyhow::Result;
 use codex_api::AuthError;
 use codex_api::SharedAuthProvider;
@@ -21,13 +18,17 @@ use codex_http_client::RouteAwareClientPool;
 use codex_http_client::RouteAwareRequestError;
 use codex_login::CodexAuth;
 use codex_login::default_client::get_codex_user_agent;
+use codex_login::token_data::IdTokenInfoError;
+use codex_login::token_data::parse_chatgpt_jwt_claims;
 use codex_model_provider::ClientAuth;
+use codex_protocol::ThreadId;
 use codex_protocol::account::PlanType as AccountPlanType;
 use codex_protocol::protocol::CreditsSnapshot;
 use codex_protocol::protocol::RateLimitReachedType;
 use codex_protocol::protocol::RateLimitSnapshot;
 use codex_protocol::protocol::RateLimitWindow;
 use codex_protocol::protocol::SpendControlLimitSnapshot;
+use codex_protocol::protocol::SpendControlUnit;
 use codex_runtime_agent_instance::RuntimeAuthManager;
 use http::Method;
 use http::StatusCode;
@@ -52,6 +53,15 @@ pub use chatgpt_turn_cost::ChatgptThreadTurnCosts;
 pub use chatgpt_turn_cost::ChatgptTurnCost;
 pub use thread_usage::ThreadUsage;
 pub use thread_usage::ThreadUsageBreakdownGroup;
+
+/// Receipt failures contain no request data or response body.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DeleteRequestError {
+    Auth,
+    Timeout,
+    Transport,
+    UnexpectedStatus(StatusCode),
+}
 
 #[derive(Debug)]
 pub enum RequestError {
@@ -329,9 +339,20 @@ impl Client {
     }
 
     pub fn with_bearer_token(self, token: String) -> Result<Self> {
-        self.with_auth_provider(std::sync::Arc::new(
-            codex_model_provider::BearerAuthProvider::new(token),
-        ))
+        let mut auth = codex_model_provider::BearerAuthProvider::new(token);
+        // Custom config servers issue their own OAuth tokens.
+        if self.config_server_base_url.is_none()
+            && let Some(token) = &auth.token
+        {
+            match parse_chatgpt_jwt_claims(token) {
+                Ok(claims) => auth.is_fedramp_account |= claims.is_fedramp_account(),
+                Err(IdTokenInfoError::Json(err)) if err.is_data() => {
+                    anyhow::bail!("Invalid ChatGPT access token claims")
+                }
+                Err(_) => {} // Opaque bearer tokens have no routing claims.
+            }
+        }
+        self.with_auth_provider(Arc::new(auth))
     }
 
     pub fn with_user_agent(mut self, ua: impl Into<String>) -> Self {
@@ -430,7 +451,7 @@ impl Client {
             .to_string();
         let identity_error_code =
             codex_response_debug_context::extract_response_debug_context_from_headers(
-                res.headers(),
+                res.codex_headers(),
             )
             .auth_error_code;
         let body = res.text().await?;
@@ -529,6 +550,49 @@ impl Client {
         Ok(serde_json::from_slice::<Transcript>(&body)?.text)
     }
 
+    /// Require one acknowledgment for all eligible threads before local deletion.
+    pub async fn record_local_thread_delete_requests(
+        &self,
+        thread_ids: &[ThreadId],
+        user_id: &str,
+        account_id: &str,
+    ) -> Result<(), DeleteRequestError> {
+        let url = format!("{}/codex/analytics-events/events", self.base_url);
+        self.auth
+            .validate_destination(&self.base_url, &url)
+            .map_err(|_| DeleteRequestError::Auth)?;
+        let events: Vec<_> = thread_ids
+            .iter()
+            .map(|thread_id| {
+                serde_json::json!({
+                    "event_type": "codex_local_thread_delete_event",
+                    "event_params": {
+                        "thread_id": thread_id,
+                        "user_id": user_id,
+                        "account_id": account_id,
+                    }
+                })
+            })
+            .collect();
+        let response = self
+            .request(Method::POST, &url)
+            .headers(self.headers().await.map_err(|_| DeleteRequestError::Auth)?)
+            .json(&serde_json::json!({"events": events}))
+            .send()
+            .await
+            .map_err(|err| {
+                if err.is_timeout() {
+                    DeleteRequestError::Timeout
+                } else {
+                    DeleteRequestError::Transport
+                }
+            })?;
+        match response.status() {
+            StatusCode::NO_CONTENT => Ok(()),
+            status => Err(DeleteRequestError::UnexpectedStatus(status)),
+        }
+    }
+
     pub async fn get_rate_limits(&self) -> Result<RateLimitSnapshot> {
         let snapshots = self.get_rate_limits_many().await?;
         let preferred = snapshots
@@ -542,9 +606,16 @@ impl Client {
         Ok(self.get_rate_limits_with_reset_credits().await?.rate_limits)
     }
 
-    pub async fn get_voice_settings(&self) -> Result<crate::VoiceSettings> {
+    pub async fn get_voice_settings(
+        &self,
+        spoken_language: Option<&str>,
+    ) -> Result<crate::VoiceSettings> {
+        let mut query = vec![("voice_mode", "wingman")];
+        if let Some(language) = spoken_language {
+            query.push(("spoken_language", language));
+        }
         let response = self
-            .voice_settings_request(Method::GET, "settings/voices", &[("voice_mode", "wingman")])
+            .voice_settings_request(Method::GET, "settings/voices", &query)
             .await?;
         Ok(response.json().await.map_err(HttpError::without_url)?)
     }
@@ -577,6 +648,56 @@ impl Client {
         Ok(response)
     }
 
+    /// Send the report IDs to the same workspace as the model request.
+    pub async fn share_feedback(
+        request: codex_model_provider::ResolvedProviderRequest,
+        report_id: &str,
+        session_id: codex_protocol::SessionId,
+        thread_id: codex_protocol::ThreadId,
+        turn_ids: &[String],
+    ) -> Result<()> {
+        use codex_login::default_client::ClientRedirectPolicy;
+        use codex_login::default_client::RESIDENCY_HEADER_NAME;
+        use codex_model_provider::ACCOUNT_ROUTING_HEADER;
+
+        let model = url::Url::parse(request.api_provider.base_url.trim_end_matches('/'))?;
+        // For direct ChatGPT auth, Reject means the provider applied a workspace route.
+        // An independently configured regional endpoint can also pass the URL checks.
+        anyhow::ensure!(
+            request.redirect_policy == ClientRedirectPolicy::Reject
+                && codex_http_client::is_openai_api_url(model.as_str())
+                && model.path().ends_with("/backend-api/codex")
+                && model.query().is_none()
+                && model.fragment().is_none()
+        );
+        let url = model.join("wham/feedback/share")?;
+        let client =
+            Self::new_without_redirects(request.api_provider.base_url, request.http_client_factory)
+                .with_auth_provider(request.api_auth)?;
+        client
+            .auth
+            .validate_destination(&client.base_url, url.as_str())?;
+        let mut headers = HeaderMap::new();
+        for name in [ACCOUNT_ROUTING_HEADER, RESIDENCY_HEADER_NAME] {
+            if let Some(header) = request.api_provider.headers.get(name) {
+                headers.insert(name, header.clone());
+            }
+        }
+        let response = client
+            .request(Method::POST, url.as_str())
+            .headers(client.headers_with(headers).await?)
+            .json(&serde_json::json!({
+                "report_id": report_id,
+                "session_id": session_id,
+                "thread_id": thread_id,
+                "turn_ids": turn_ids,
+            }))
+            .send()
+            .await?;
+        anyhow::ensure!(response.status().is_success());
+        Ok(())
+    }
+
     pub async fn get_accounts_check(
         &self,
     ) -> std::result::Result<AccountsCheckResponse, RequestError> {
@@ -589,99 +710,6 @@ impl Client {
             .map_err(|_| RequestError::Other(anyhow::anyhow!("Invalid accounts response.")))
     }
 
-    pub async fn list_tasks(
-        &self,
-        limit: Option<i32>,
-        task_filter: Option<&str>,
-        environment_id: Option<&str>,
-        cursor: Option<&str>,
-    ) -> Result<PaginatedListTaskListItem> {
-        let url = self.list_tasks_url(limit, task_filter, environment_id, cursor)?;
-        let req = self
-            .request(Method::GET, &url)
-            .headers(self.headers().await?);
-        let (body, ct) = self.exec_request(req, "GET", &url).await?;
-        self.decode_json::<PaginatedListTaskListItem>(&url, &ct, &body)
-    }
-
-    fn list_tasks_url(
-        &self,
-        limit: Option<i32>,
-        task_filter: Option<&str>,
-        environment_id: Option<&str>,
-        cursor: Option<&str>,
-    ) -> Result<String> {
-        let url = match self.path_style {
-            PathStyle::CodexApi => format!("{}/api/codex/tasks/list", self.base_url),
-            PathStyle::ChatGptApi => format!("{}/wham/tasks/list", self.base_url),
-        };
-        if limit.is_none() && task_filter.is_none() && environment_id.is_none() && cursor.is_none()
-        {
-            return Ok(url);
-        }
-        let mut url = url::Url::parse(&url)?;
-        {
-            let mut query = url.query_pairs_mut();
-            if let Some(limit) = limit {
-                query.append_pair("limit", &limit.to_string());
-            }
-            if let Some(task_filter) = task_filter {
-                query.append_pair("task_filter", task_filter);
-            }
-            if let Some(cursor) = cursor {
-                query.append_pair("cursor", cursor);
-            }
-            if let Some(environment_id) = environment_id {
-                query.append_pair("environment_id", environment_id);
-            }
-        }
-        Ok(url.to_string())
-    }
-
-    pub async fn get_task_details(&self, task_id: &str) -> Result<CodeTaskDetailsResponse> {
-        let (parsed, _body, _ct) = self.get_task_details_with_body(task_id).await?;
-        Ok(parsed)
-    }
-
-    pub async fn get_task_details_with_body(
-        &self,
-        task_id: &str,
-    ) -> Result<(CodeTaskDetailsResponse, String, String)> {
-        let url = match self.path_style {
-            PathStyle::CodexApi => format!("{}/api/codex/tasks/{}", self.base_url, task_id),
-            PathStyle::ChatGptApi => format!("{}/wham/tasks/{}", self.base_url, task_id),
-        };
-        let req = self
-            .request(Method::GET, &url)
-            .headers(self.headers().await?);
-        let (body, ct) = self.exec_request(req, "GET", &url).await?;
-        let parsed: CodeTaskDetailsResponse = self.decode_json(&url, &ct, &body)?;
-        Ok((parsed, body, ct))
-    }
-
-    pub async fn list_sibling_turns(
-        &self,
-        task_id: &str,
-        turn_id: &str,
-    ) -> Result<TurnAttemptsSiblingTurnsResponse> {
-        let url = match self.path_style {
-            PathStyle::CodexApi => format!(
-                "{}/api/codex/tasks/{}/turns/{}/sibling_turns",
-                self.base_url, task_id, turn_id
-            ),
-            PathStyle::ChatGptApi => format!(
-                "{}/wham/tasks/{}/turns/{}/sibling_turns",
-                self.base_url, task_id, turn_id
-            ),
-        };
-        let req = self
-            .request(Method::GET, &url)
-            .headers(self.headers().await?);
-        let (body, ct) = self.exec_request(req, "GET", &url).await?;
-        self.decode_json::<TurnAttemptsSiblingTurnsResponse>(&url, &ct, &body)
-    }
-
-    /// `GET /api/codex/config/bundle` (Lemex API style) or
     /// `GET /wham/config/bundle` (ChatGPT backend-api style), or
     /// `GET /codex/config/bundle` beneath a custom config server's base URL.
     pub async fn get_config_bundle(
@@ -723,40 +751,6 @@ impl Client {
         let (body, ct) = self.exec_request_detailed(req, "GET", &url).await?;
         self.decode_json::<CodexUserSettingsResponse>(&url, &ct, &body)
             .map_err(RequestError::from)
-    }
-
-    /// Create a new task (user turn) by POSTing to the appropriate backend path
-    /// based on `path_style`. Returns the created task id.
-    pub async fn create_task(&self, request_body: serde_json::Value) -> Result<String> {
-        let url = match self.path_style {
-            PathStyle::CodexApi => format!("{}/api/codex/tasks", self.base_url),
-            PathStyle::ChatGptApi => format!("{}/wham/tasks", self.base_url),
-        };
-        let req = self
-            .request(Method::POST, &url)
-            .headers(self.headers().await?)
-            .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
-            .json(&request_body);
-        let (body, ct) = self.exec_request(req, "POST", &url).await?;
-        // Extract id from JSON: prefer `task.id`; fallback to top-level `id` when present.
-        match serde_json::from_str::<serde_json::Value>(&body) {
-            Ok(v) => {
-                if let Some(id) = v
-                    .get("task")
-                    .and_then(|t| t.get("id"))
-                    .and_then(|s| s.as_str())
-                {
-                    Ok(id.to_string())
-                } else if let Some(id) = v.get("id").and_then(|s| s.as_str()) {
-                    Ok(id.to_string())
-                } else {
-                    anyhow::bail!(
-                        "POST {url} succeeded but no task id found; content-type={ct}; body={body}"
-                    );
-                }
-            }
-            Err(e) => anyhow::bail!("Decode error for {url}: {e}; content-type={ct}; body={body}"),
-        }
     }
 
     // rate limit helpers
@@ -821,7 +815,7 @@ impl Client {
         let spend_control_reached = spend_control.as_ref().map(|details| details.reached);
         let individual_limit = spend_control
             .and_then(|details| details.individual_limit.flatten())
-            .map(|details| Self::map_individual_limit(*details));
+            .and_then(|details| Self::map_individual_limit(*details));
         RateLimitSnapshot {
             limit_id,
             limit_name,
@@ -893,13 +887,20 @@ impl Client {
 
     fn map_individual_limit(
         details: crate::types::SpendControlLimitDetails,
-    ) -> SpendControlLimitSnapshot {
-        SpendControlLimitSnapshot {
+    ) -> Option<SpendControlLimitSnapshot> {
+        let unit = match details.unit.as_deref() {
+            None | Some("credit") => SpendControlUnit::Credit,
+            Some("usd") => SpendControlUnit::Usd,
+            // Keep the rest of the account snapshot without mislabeling an unknown unit.
+            Some(_) => return None,
+        };
+        Some(SpendControlLimitSnapshot {
+            unit,
             limit: details.limit,
             used: details.used,
             remaining_percent: details.remaining_percent,
             resets_at: i64::from(details.reset_at),
-        }
+        })
     }
 
     fn map_plan_type(plan_type: crate::types::PlanType) -> AccountPlanType {
@@ -919,6 +920,9 @@ impl Client {
             }
             crate::types::PlanType::Business => AccountPlanType::Business,
             crate::types::PlanType::Ent26 => AccountPlanType::Ent26,
+            crate::types::PlanType::HcConsumption => AccountPlanType::HcConsumption,
+            crate::types::PlanType::Law => AccountPlanType::Law,
+            crate::types::PlanType::FinServ => AccountPlanType::FinServ,
             crate::types::PlanType::EnterpriseCbpAutomation => {
                 AccountPlanType::EnterpriseCbpAutomation
             }
@@ -991,6 +995,15 @@ mod tests {
         let ent26 = serde_json::from_str::<crate::types::PlanType>("\"ent26\"")
             .expect("ent26 backend plan should deserialize");
         assert_eq!(Client::map_plan_type(ent26), AccountPlanType::Ent26);
+        for (raw, expected) in [
+            ("hc_consumption", AccountPlanType::HcConsumption),
+            ("law", AccountPlanType::Law),
+            ("finserv", AccountPlanType::FinServ),
+        ] {
+            let plan = serde_json::from_value(serde_json::json!(raw))
+                .expect("backend plan should deserialize");
+            assert_eq!(Client::map_plan_type(plan), expected);
+        }
     }
 
     #[test]
@@ -1038,6 +1051,7 @@ mod tests {
                     individual_limit: Some(Some(Box::new(
                         crate::types::SpendControlLimitDetails {
                             source: None,
+                            unit: Some("usd".to_string()),
                             limit: "25000".to_string(),
                             used: "8000".to_string(),
                             remaining: "17000".to_string(),
@@ -1084,6 +1098,7 @@ mod tests {
         assert_eq!(
             snapshots[0].individual_limit,
             Some(SpendControlLimitSnapshot {
+                unit: SpendControlUnit::Usd,
                 limit: "25000".to_string(),
                 used: "8000".to_string(),
                 remaining_percent: 68,

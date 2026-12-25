@@ -333,9 +333,7 @@ fn apply_reasoning(
     if !rcp {
         return;
     }
-    // HTTP acceptance alone does not establish a distinct reasoning level:
-    // GLM silently maps unknown values to max. Use the verified bundled profiles,
-    // matching the most specific dated/quantized deployment before a base model.
+    // Match the most specific verified deployment before a base model.
     let family = deployed_model.unwrap_or(&model.slug);
     model.supported_reasoning_levels.clear();
     model.default_reasoning_level = None;
@@ -343,6 +341,10 @@ fn apply_reasoning(
         .models
         .iter()
         .filter(|profile| {
+            if is_rcp_kimi_k3_1_pro(&profile.slug) {
+                // Only these IDs also have Kimi's request role compatibility.
+                return is_rcp_kimi_k3_1_pro(family) && is_rcp_kimi_k3_1_pro(&model.slug);
+            }
             family == profile.slug
                 || family
                     .strip_prefix(&profile.slug)
@@ -500,22 +502,23 @@ mod tests {
     }
 
     #[test]
-    fn dated_deepseek_model_has_its_actual_efforts() {
-        let body = br#"{"data":[{"id":"deepseek-ai/DeepSeek-V4.1-Flash-1017"}]}"#;
+    fn both_dated_deepseek_models_default_to_max() {
+        let body = br#"{"data":[{"id":"deepseek-ai/DeepSeek-V4.1-Flash-1017"},{"id":"deepseek-ai/DeepSeek-V4.1-Flash-1214"}]}"#;
         let models = decode_catalog(body, None, &bundled_catalog()).unwrap();
-        assert_eq!(
-            models[0].default_reasoning_level,
-            Some(ReasoningEffort::Max)
-        );
-        assert_eq!(
-            models[0]
-                .supported_reasoning_levels
-                .iter()
-                .map(|option| option.effort.as_str())
-                .collect::<Vec<_>>(),
-            ["none", "low", "high", "xhigh", "max"]
-        );
-        assert!(!models[0].supports_reasoning_summary_parameter);
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].slug, "deepseek-ai/DeepSeek-V4.1-Flash-1214");
+        for model in models {
+            assert_eq!(model.default_reasoning_level, Some(ReasoningEffort::Max));
+            assert_eq!(
+                model
+                    .supported_reasoning_levels
+                    .iter()
+                    .map(|option| option.effort.as_str())
+                    .collect::<Vec<_>>(),
+                ["none", "low", "high", "xhigh", "max"]
+            );
+            assert!(!model.supports_reasoning_summary_parameter);
+        }
     }
 
     #[test]
@@ -551,16 +554,16 @@ mod tests {
 
     #[test]
     fn aliases_follow_the_deployed_models_reasoning_rules() {
-        let metadata = json!({"data":[{"model_name":"epfl-aiaas/small","litellm_params":{"model":"hosted_vllm/deepseek-ai/DeepSeek-V4.1-Flash"},"model_info":{"mode":"completion"}}]});
+        let metadata = json!({"data":[{"model_name":"epfl-aiaas/large","litellm_params":{"model":"hosted_vllm/deepseek-ai/DeepSeek-V4.1-Flash-1214"},"model_info":{"mode":"completion"}}]});
         let models = decode_catalog(
-            br#"{"data":[{"id":"epfl-aiaas/small"}]}"#,
+            br#"{"data":[{"id":"epfl-aiaas/large"}]}"#,
             Some(&metadata),
             &bundled_catalog(),
         )
         .unwrap();
         assert_eq!(
             models[0].default_reasoning_level,
-            Some(ReasoningEffort::High)
+            Some(ReasoningEffort::Max)
         );
         assert!(
             !models[0]
@@ -594,14 +597,14 @@ mod tests {
             }];
         }
         let models = decode_catalog(
-            br#"{"data":[{"id":"Qwen/Qwen3.8-27B"},{"id":"zai-org/GLM-5.3-Flash"},{"id":"Qwen/Qwen3.5-397B-A17B"}]}"#,
+            br#"{"data":[{"id":"Qwen/Qwen3.8-27B"},{"id":"moonshotai/Kimi-K3.1-Pro"},{"id":"Qwen/Qwen3.5-397B-A17B"}]}"#,
             None,
             &stale_seed,
         )
         .unwrap();
         for (id, expected) in [
             ("Qwen/Qwen3.8-27B", vec!["none", "low", "medium", "xhigh"]),
-            ("zai-org/GLM-5.3-Flash", vec!["low", "high", "max"]),
+            ("moonshotai/Kimi-K3.1-Pro", vec!["low", "high", "max"]),
             ("Qwen/Qwen3.5-397B-A17B", vec![]),
         ] {
             let model = models.iter().find(|model| model.slug == id).unwrap();

@@ -17,6 +17,7 @@ use crate::agent::types::LiveAgent;
 use crate::agent::types::MessageDeliveryMode;
 use crate::agent_communication::AgentCommunicationContext;
 use crate::agent_communication::AgentCommunicationKind;
+use crate::agent_communication::SamplingPredecessor;
 use crate::codex_thread::GuardianRootSnapshot;
 use crate::codex_thread::ThreadConfigSnapshot;
 use crate::rollout_budget::RolloutBudgetReminder;
@@ -78,6 +79,7 @@ impl AgentControl for LocalAgentControl {
                     message,
                     mode,
                     source_tool_call_id,
+                    source_response_id,
                 } => {
                     if mode != MessageDeliveryMode::TriggerTurn {
                         return Err(CodexErr::InvalidRequest(
@@ -102,6 +104,7 @@ impl AgentControl for LocalAgentControl {
                             kind: AgentCommunicationKind::Spawn,
                             sender_thread_id: caller,
                             source_tool_call_id,
+                            predecessor: Some(SamplingPredecessor(source_response_id)),
                         },
                     )
                 }
@@ -136,13 +139,10 @@ impl AgentControl for LocalAgentControl {
                     message,
                     mode,
                     source_tool_call_id,
+                    source_response_id,
                 } => {
                     let receiver = self.runtime.ensure_agent_known(target)?;
-                    let author = self
-                        .runtime
-                        .ensure_agent_known(caller)?
-                        .agent_path
-                        .unwrap_or_else(AgentPath::root);
+                    let author = self.runtime.ensure_agent_known(caller)?.agent_path;
                     if mode == MessageDeliveryMode::TriggerTurn
                         && receiver.agent_path.as_ref().is_some_and(AgentPath::is_root)
                     {
@@ -155,11 +155,19 @@ impl AgentControl for LocalAgentControl {
                             "target agent is missing an agent_path".to_string(),
                         )
                     })?;
+                    // A follow-up from the direct parent dispatches more work.
+                    // The display fallback for an unknown author is not evidence.
+                    let parent_dispatch = mode != MessageDeliveryMode::QueueOnly
+                        && receiver_path
+                            .rsplit_once('/')
+                            .is_some_and(|(parent, _)| author.as_deref() == Some(parent));
+                    let author = author.unwrap_or_else(AgentPath::root);
+                    let communication = message.into_communication(author, receiver_path, mode);
                     // Cold-restored children still reload lazily on any message. Only
                     // locally evicted recipients can retain mail without reloading.
                     // Loaded recipients go straight to delivery, which rejects sends
                     // racing an in-progress eviction when it acquires the residency pin.
-                    let _residency_pin = if mode == MessageDeliveryMode::TriggerTurn
+                    let _residency_pin = if communication.trigger_turn
                         || (self.runtime.upgrade()?.get_thread(target).await.is_err()
                             && self.runtime.registry.evicted_environments(target).is_none())
                     {
@@ -168,10 +176,20 @@ impl AgentControl for LocalAgentControl {
                     } else {
                         None
                     };
-                    let communication = message.into_communication(author, receiver_path, mode);
+                    if !communication.trigger_turn {
+                        start_options.parent_turn_id = None;
+                    }
+                    // Queued V2 reports carry a source without changing their delivery kind.
+                    let parent_report = mode != MessageDeliveryMode::TriggerTurn
+                        && communication
+                            .author
+                            .rsplit_once('/')
+                            .is_some_and(|(parent, _)| parent == communication.recipient.as_str());
                     let kind = match mode {
-                        MessageDeliveryMode::QueueOnly => {
-                            start_options.parent_turn_id = None;
+                        MessageDeliveryMode::WakeWorker if parent_report => {
+                            AgentCommunicationKind::ParentMessage
+                        }
+                        MessageDeliveryMode::QueueOnly | MessageDeliveryMode::WakeWorker => {
                             AgentCommunicationKind::Message
                         }
                         MessageDeliveryMode::TriggerTurn => AgentCommunicationKind::Followup,
@@ -184,6 +202,8 @@ impl AgentControl for LocalAgentControl {
                                 kind,
                                 sender_thread_id: caller,
                                 source_tool_call_id,
+                                predecessor: (parent_dispatch || parent_report)
+                                    .then_some(SamplingPredecessor(source_response_id)),
                             },
                             start_options,
                         )
@@ -231,7 +251,9 @@ impl AgentControl for LocalAgentControl {
                     self.interrupt_agent(target, Op::Interrupt).await?;
                     Ok(snapshot)
                 }
-                MultiAgentVersion::V2 => self.interrupt_spawned_agent(caller, target).await,
+                MultiAgentVersion::V2 | MultiAgentVersion::V3 => {
+                    self.interrupt_spawned_agent(caller, target, version).await
+                }
             }
         })
     }
@@ -314,9 +336,11 @@ impl AgentControl for LocalAgentControl {
     fn turn_finished<'a>(
         &'a self,
         outcome: AgentTurnOutcome,
+        version: MultiAgentVersion,
+        response_id: Option<String>,
         trace: &'a ThreadTraceContext,
     ) -> BoxFuture<'a, ()> {
-        Box::pin(self.notify_parent_of_terminal_turn(outcome, trace))
+        Box::pin(self.notify_parent_of_terminal_turn(outcome, version, response_id, trace))
     }
 
     fn service_tier(&self) -> Option<String> {

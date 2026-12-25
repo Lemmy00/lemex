@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 
 from packaging.version import InvalidVersion, Version
 
-MINIMUM_RUNTIME_VERSION = "0.151.0"
+MINIMUM_RUNTIME_VERSION = "0.1.8"
 
 
 def require_runtime_version(version: str | None) -> None:
@@ -23,7 +23,7 @@ def require_runtime_version(version: str | None) -> None:
     except InvalidVersion:
         pass
     raise ValueError(
-        f"Codex CLI {MINIMUM_RUNTIME_VERSION} or newer is required; "
+        f"Lemex CLI {MINIMUM_RUNTIME_VERSION} or newer is required; "
         f"reported version is {version or 'unknown'!r}"
     )
 

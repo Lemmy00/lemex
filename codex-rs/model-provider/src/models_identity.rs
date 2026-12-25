@@ -9,6 +9,7 @@ use codex_protocol::error::Result as CoreResult;
 use sha2::Digest;
 use sha2::Sha256;
 
+use crate::auth::needs_saved_rcp_key;
 use crate::auth::resolve_provider_auth;
 use crate::provider::resolve_api_provider;
 
@@ -17,12 +18,13 @@ pub(crate) fn identity(
     auth: Option<&CodexAuth>,
 ) -> CoreResult<String> {
     // Provider bearer overrides replace the login credential and its account metadata.
-    let auth =
-        if provider_info.env_key.is_some() || provider_info.experimental_bearer_token.is_some() {
-            None
-        } else {
-            auth
-        };
+    let auth = if (provider_info.env_key.is_some() && !needs_saved_rcp_key(provider_info))
+        || provider_info.experimental_bearer_token.is_some()
+    {
+        None
+    } else {
+        auth
+    };
     let mut api_provider = resolve_api_provider(provider_info, auth)?;
     let mut digest = Sha256::new();
     // Length-prefix every field to avoid ambiguity between adjacent values.

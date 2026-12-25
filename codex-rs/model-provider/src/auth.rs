@@ -83,6 +83,8 @@ pub struct ResolvedProviderAuth {
     pub auth: SharedAuthProvider,
     pub agent_identity_telemetry: Option<AgentIdentityTelemetry>,
     pub runtime: Option<RuntimeAuth>,
+    /// Supplied by the same lookup as the request headers.
+    pub(crate) oauth: Arc<[codex_login::OAuthSessionBinding]>,
 }
 
 impl ResolvedProviderAuth {
@@ -92,16 +94,29 @@ impl ResolvedProviderAuth {
             auth,
             agent_identity_telemetry: None,
             runtime: None,
+            oauth: Arc::default(),
         }
     }
 
-    pub(crate) fn for_runtime(selected: RuntimeAuth, mode: RuntimeAuthMode) -> Self {
+    /// Prepare credentials for a selected runtime before composing provider auth.
+    pub fn for_runtime(selected: RuntimeAuth, mode: RuntimeAuthMode) -> Self {
         Self {
             credential: Some(selected.auth().clone()),
             auth: selected.clone().into_auth_provider(mode),
             agent_identity_telemetry: None,
             runtime: Some(selected),
+            oauth: Arc::default(),
         }
+    }
+
+    /// Keep the selected runtime and any secondary session pinned to these credentials.
+    pub fn auth_owner(&self, primary: Option<AuthOwner>) -> Option<AuthOwner> {
+        let owner = self
+            .runtime
+            .as_ref()
+            .map(|selected| selected.auth_owner().clone())
+            .or(primary)?;
+        Some(owner.with_oauth(Arc::clone(&self.oauth)))
     }
 
     /// Preserve the caller's transport configuration and bind it to the selected login.
@@ -148,6 +163,7 @@ impl ResolvedProviderAuth {
             auth: Arc::new(AgentIdentityAuthProvider { auth }),
             agent_identity_telemetry: Some(agent_identity_telemetry),
             runtime: None,
+            oauth: Arc::default(),
         }
     }
 }
@@ -350,15 +366,22 @@ pub(crate) fn auth_manager_for_provider(
     }
 }
 
+/// The RCP key saved by `lemex setup` is a fallback for the standard environment key.
+pub(crate) fn needs_saved_rcp_key(provider: &ModelProviderInfo) -> bool {
+    provider.is_rcp()
+        && provider.env_key.as_deref() == Some(codex_model_provider_info::LEMEX_API_KEY_ENV_VAR)
+        && provider.model_catalog_url.is_none()
+        && provider.experimental_bearer_token.is_none()
+        && provider.api_key().is_err()
+}
+
 pub(crate) fn resolve_provider_auth(
     auth: Option<&CodexAuth>,
     provider: &ModelProviderInfo,
 ) -> codex_protocol::error::Result<SharedAuthProvider> {
     // The built-in RCP provider accepts the saved API key from `lemex setup`.
     // Environment credentials take precedence; account tokens never supply an API key.
-    if provider.name == codex_model_provider_info::RCP_PROVIDER_NAME
-        && provider.env_key.as_deref() == Some(codex_model_provider_info::LEMEX_API_KEY_ENV_VAR)
-        && provider.api_key().is_err()
+    if needs_saved_rcp_key(provider)
         && let Some(auth @ CodexAuth::ApiKey(_)) = auth
     {
         return Ok(auth_provider_from_auth(auth));

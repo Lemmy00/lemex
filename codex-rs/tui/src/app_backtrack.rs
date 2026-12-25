@@ -33,8 +33,9 @@ use crate::app_event::AppEvent;
 use crate::app_server_session::AppServerSession;
 use crate::bottom_pane::LocalImageAttachment;
 use crate::chatwidget::ChatWidget;
+use crate::chatwidget::MentionProjection;
 use crate::chatwidget::UserMessage;
-use crate::chatwidget::mention_bindings_from_user_inputs;
+use crate::chatwidget::recalled_mentions;
 use crate::history_cell::SessionInfoCell;
 use crate::history_cell::UserHistoryCell;
 use crate::history_cell::sanitize_user_text;
@@ -127,7 +128,7 @@ impl App {
     /// If browsing is active, Left/Right steps selection, Esc cancels, and Enter
     /// confirms. Otherwise, Esc begins preview mode and all other events are forwarded to the
     /// overlay.
-    pub(crate) async fn handle_backtrack_overlay_event(
+    pub(crate) fn handle_backtrack_overlay_event(
         &mut self,
         tui: &mut tui::Tui,
         app_server: &mut AppServerSession,
@@ -137,7 +138,13 @@ impl App {
             self.overlay_forward_event(tui, event)?;
             return Ok(true);
         }
-        self.handle_legacy_transcript_event(tui, app_server, event)
+        let activation = match event {
+            TuiEvent::Key(key) => Some(key),
+            _ => None,
+        };
+        let handled = self.handle_legacy_transcript_event(tui, app_server, event)?;
+        {}
+        Ok(handled)
     }
 
     /// Handle global Esc presses for backtracking when no overlay is present.
@@ -198,29 +205,16 @@ impl App {
             {
                 self.transcript_view.history = TranscriptHistoryState::Partial;
             }
-            self.transcript_view.set_presentation(
+            let thread_view = self.thread_views.current_mut();
+            thread_view.transcript_view.set_presentation(
                 /*detailed*/ true,
-                self.chat_widget.history_render_mode(),
+                thread_view.chat_widget.history_render_mode(),
             );
             tui.frame_requester().schedule_frame();
             return;
         }
         let _ = tui.enter_alt_screen();
-        self.overlay = Some(
-            Overlay::new_transcript(
-                self.transcript_cells.clone(),
-                self.keymap.pager.clone(),
-                self.local_settings.copy_on_select(),
-                self.local_settings
-                    .tui
-                    .mouse_scroll_speed
-                    .unwrap_or(/*default*/ 1.0),
-                tui.terminal.bidi_layout,
-            )
-            .with_copy_on_select_clear_selection(
-                self.local_settings.tui.copy_on_select_clear_selection,
-            ),
-        );
+        self.overlay = Some(self.new_transcript_reader(tui, self.transcript_cells.clone()));
         if self.scrollback_has_older_history
             && let Some(Overlay::Transcript(overlay)) = self.overlay.as_mut()
         {
@@ -229,18 +223,38 @@ impl App {
         tui.frame_requester().schedule_frame();
     }
 
-    /// Close the current overlay and restore normal UI.
+    pub(crate) fn new_transcript_reader(
+        &self,
+        tui: &tui::Tui,
+        cells: Vec<Arc<dyn crate::history_cell::HistoryCell>>,
+    ) -> Overlay {
+        Overlay::new_transcript(
+            cells,
+            self.keymap.pager.clone(),
+            self.local_settings.copy_on_select(),
+            self.local_settings
+                .tui
+                .mouse_scroll_speed
+                .unwrap_or(/*default*/ 1.0),
+            tui.terminal.bidi_layout,
+        )
+        .with_copy_on_select_clear_selection(self.local_settings.tui.copy_on_select_clear_selection)
+    }
+
+    /// Close the current overlay and restore normal UI, retaining Analytics navigation state.
     pub(crate) fn close_transcript_overlay(&mut self, tui: &mut tui::Tui) {
         if tui.is_owned_screen() && self.overlay.is_none() {
-            self.transcript_view.set_presentation(
+            let thread_view = self.thread_views.current_mut();
+            thread_view.transcript_view.set_presentation(
                 /*detailed*/ false,
-                self.chat_widget.history_render_mode(),
+                thread_view.chat_widget.history_render_mode(),
             );
             self.backtrack.overlay_preview_active = false;
             self.reset_backtrack_state();
             tui.frame_requester().schedule_frame();
             return;
         }
+        {}
         let _ = tui.leave_alt_screen();
         self.overlay = None;
         let was_backtrack = self.backtrack.overlay_preview_active;
@@ -250,11 +264,6 @@ impl App {
                 lines,
                 self.history_line_wrap_policy(),
             );
-        }
-        if self.pending_thread_usage_history_refresh
-            && let Err(err) = self.refresh_thread_usage_history_tail(tui)
-        {
-            tracing::warn!(error = %err, "failed to refresh thread usage after closing overlay");
         }
         self.backtrack.overlay_preview_active = false;
         tui.frame_requester().schedule_frame();
@@ -361,23 +370,9 @@ impl App {
 
     /// Apply a computed backtrack selection to the overlay and internal counter.
     pub(crate) fn apply_backtrack_selection_internal(&mut self, nth_user_message: usize) {
-        if let Some(cell_idx) = nth_user_position(&self.transcript_cells, nth_user_message) {
-            self.backtrack.nth_user_message = nth_user_message;
-            if let Some(Overlay::Transcript(t)) = &mut self.overlay {
-                t.set_highlight_cell(Some(cell_idx));
-            }
-            if self.overlay.is_none() {
-                self.transcript_view.set_highlight(Some(cell_idx));
-                self.transcript_view
-                    .ensure_entry_visible(&self.transcript_cells, cell_idx);
-            }
-        } else {
-            self.backtrack.nth_user_message = usize::MAX;
-            if let Some(Overlay::Transcript(t)) = &mut self.overlay {
-                t.set_highlight_cell(/*cell*/ None);
-            }
-            self.transcript_view.set_highlight(/*index*/ None);
-        }
+        self.thread_views
+            .current_mut()
+            .update_backtrack_selection(nth_user_message, self.overlay.as_mut());
     }
 
     /// Forwards an event to the overlay and closes it if done.
@@ -406,10 +401,7 @@ impl App {
         }
         let width = tui.terminal.last_known_screen_size.width.max(/*other*/ 1);
         let footer = self.prompt_navigation_footer(width.saturating_sub(/*rhs*/ 2));
-        if let Some(Overlay::Transcript(overlay)) = &mut self.overlay {
-            overlay.browsing_footer =
-                footer.and_then(|footer| footer.text.lines.into_iter().next());
-        }
+        {}
         let input = matches!(&event, TuiEvent::Key(key) if key.kind != KeyEventKind::Release)
             || matches!(&event, TuiEvent::Mouse(mouse) if mouse.kind != crossterm::event::MouseEventKind::Moved);
         if (input
@@ -425,10 +417,19 @@ impl App {
             t.motion = crate::motion::MotionMode::from_animations_enabled(
                 self.local_settings.tui.animations && self.local_settings.tui.effects.shimmer,
             );
-            let active_key = self.chat_widget.active_cell_transcript_key();
-            let chat_widget = &self.chat_widget;
-            let detailed = t.is_detailed();
+            let thread_view = self.thread_views.current();
+            let active_key = thread_view.chat_widget.active_cell_transcript_key();
+            // Input can arrive before a resize notification. Only batch scrolls against
+            // the last painted viewport if the terminal still has the same dimensions.
             let size = tui.prepare_draw_size()?;
+            if size == tui.terminal.last_known_screen_size
+                && t.can_scroll_without_refresh(&event, active_key)
+            {
+                t.handle_event(tui, event)?;
+                return Ok(());
+            }
+            let chat_widget = &thread_view.chat_widget;
+            let detailed = t.is_detailed();
             t.sync_search_live_tail(size.width.max(/*other*/ 1), active_key, |width| {
                 chat_widget.active_cell_transcript_hyperlink_lines(width)
             });
@@ -445,13 +446,20 @@ impl App {
                 }
             });
             // Refresh visible rows before selection captures this live revision.
-            let result = tui.with_shortcut_hud(hud, |tui| {
-                if input { t.draw(tui) } else { Ok(()) }.and_then(|()| t.handle_event(tui, event))
-            });
+            let completed_copy = t.prepare_event(tui, &event);
+            let result: Result<()> = {
+                tui.with_shortcut_hud(hud, |tui| t.draw(tui))
+                    .map_err(Into::into)
+            };
             if result.is_err() {
                 let _ = tui.set_mouse_capture(tui::MouseCapture::Inherit);
             }
-            let completed_copy = result?;
+            result?;
+            let Some(Overlay::Transcript(t)) = &mut self.overlay else {
+                return Ok(());
+            };
+            t.handle_input(tui, event);
+            {}
             let thread_link = t.pending_thread_link.take();
             let close_overlay = t.is_done() || thread_link.is_some();
             let select_mode_closed = was_select_mode && (!t.is_select_mode() || close_overlay);
@@ -467,23 +475,27 @@ impl App {
                 tui.frame_requester()
                     .schedule_frame_in(std::time::Duration::from_millis(50));
             }
+            let thread_view = self.thread_views.current_mut();
             if pending_follow_id != pending_follow_before
                 && let (Some(id), Some(key)) = (pending_follow_id, select_exit_key)
             {
-                self.backtrack.pending_select_exit_key = Some((id, key));
+                thread_view.backtrack.pending_select_exit_key = Some((id, key));
             }
             let completed_exit_key = completed_copy.and_then(|completed_id| {
-                self.backtrack
+                thread_view
+                    .backtrack
                     .finish_pending_select_exit_key(completed_id, select_mode_closed)
             });
             if select_mode_closed {
-                self.backtrack.select_exit_key = select_exit_key.or(completed_exit_key);
+                thread_view.backtrack.select_exit_key = select_exit_key.or(completed_exit_key);
                 if select_exit_key.is_some() {
-                    self.backtrack.pending_select_exit_key = None;
+                    thread_view.backtrack.pending_select_exit_key = None;
                 }
             }
             if close_overlay {
                 self.close_transcript_overlay(tui);
+                // In press-only terminals the next Esc exits room message navigation.
+                {}
                 tui.frame_requester().schedule_frame();
             }
             return Ok(());
@@ -516,18 +528,6 @@ impl App {
         let selection = self.backtrack_selection(self.backtrack.nth_user_message);
         self.reset_backtrack_state();
         selection
-    }
-
-    /// Clear all backtrack-related state and composer hints.
-    pub(crate) fn reset_backtrack_state(&mut self) {
-        self.backtrack.origin = None;
-        self.backtrack.primed = false;
-        self.backtrack.overlay_preview_active = false;
-        self.backtrack.base_id = None;
-        self.backtrack.nth_user_message = usize::MAX;
-        self.transcript_view.set_highlight(/*index*/ None);
-        // In case a hint is somehow still visible (e.g., race with overlay open/close).
-        self.chat_widget.clear_esc_backtrack_hint();
     }
 
     fn backtrack_selection(&self, nth_user_message: usize) -> Option<BacktrackSelection> {
@@ -593,6 +593,7 @@ pub(crate) fn loaded_prompt_boundaries(turns: &[Turn]) -> Vec<(String, Option<St
 /// A turn can contain multiple user messages when it was steered. Only its initial prompt can be
 /// reopened independently because app-server cannot revert in the middle of a turn.
 pub(crate) fn backtrack_revert_before_turn_id(
+    projection: MentionProjection,
     turns: &mut Vec<Turn>,
     loaded: &[(String, Option<String>)],
     nth_user_message: usize,
@@ -667,6 +668,8 @@ pub(crate) fn backtrack_revert_before_turn_id(
                 continue;
             }
 
+            let annotated = projection.annotate(content);
+            let content = annotated.as_deref().unwrap_or(content);
             let display = ChatWidget::user_message_display_from_inputs(content);
             if hidden_nested_review_turn {
                 continue;
@@ -701,7 +704,11 @@ pub(crate) fn backtrack_revert_before_turn_id(
             {
                 bail!("the selected transcript prompt no longer matches the persisted thread");
             }
-            prompt.mention_bindings = mention_bindings_from_user_inputs(content, &display.message);
+            (prompt.mention_bindings, prompt.text_elements) = recalled_mentions(content);
+            // Match the original transcript first. Only the editable copy gets quote framing.
+            if let Some(text) = display.editable_reply_text() {
+                prompt.text = text;
+            }
 
             let before_turn_id = turn.id.clone();
             turns.truncate(turn_index);
@@ -844,6 +851,7 @@ mod tests {
     fn turn(turn_id: &str, status: TurnStatus, user_messages: usize) -> Turn {
         Turn {
             id: turn_id.to_string(),
+            client_turn_id: None,
             root_turn_id: None,
             items: (0..user_messages)
                 .map(|index| ThreadItemPayload::UserMessage {
@@ -898,6 +906,7 @@ mod tests {
 
         assert_eq!(
             backtrack_revert_before_turn_id(
+                MentionProjection::Unchanged,
                 &mut turns.clone(),
                 &[],
                 /*nth_user_message*/ 0,
@@ -908,6 +917,7 @@ mod tests {
         );
         assert_eq!(
             backtrack_revert_before_turn_id(
+                MentionProjection::Unchanged,
                 &mut turns,
                 &[],
                 /*nth_user_message*/ 1,
@@ -927,6 +937,7 @@ mod tests {
         )];
 
         let error = backtrack_revert_before_turn_id(
+            MentionProjection::Unchanged,
             &mut turns,
             &[],
             /*nth_user_message*/ 1,
@@ -972,6 +983,7 @@ mod tests {
         let loaded = loaded_prompt_boundaries(&snapshot);
         assert_eq!(
             backtrack_revert_before_turn_id(
+                MentionProjection::Unchanged,
                 &mut turns,
                 &loaded,
                 /*nth_user_message*/ 0,
@@ -995,6 +1007,7 @@ mod tests {
             Some(turns[0].items[1].id().to_string()),
         );
         let error = backtrack_revert_before_turn_id(
+            MentionProjection::Unchanged,
             &mut turns,
             &[start_item],
             /*nth_user_message*/ 0,
@@ -1017,6 +1030,7 @@ mod tests {
 
         assert_eq!(
             backtrack_revert_before_turn_id(
+                MentionProjection::Unchanged,
                 &mut turns,
                 &[],
                 /*nth_user_message*/ 0,
@@ -1028,6 +1042,7 @@ mod tests {
         );
         assert_eq!(
             backtrack_revert_before_turn_id(
+                MentionProjection::Unchanged,
                 &mut turns,
                 &[],
                 /*nth_user_message*/ 1,
@@ -1045,6 +1060,7 @@ mod tests {
         )];
         assert_eq!(
             backtrack_revert_before_turn_id(
+                MentionProjection::Unchanged,
                 &mut completed_turns,
                 &[],
                 /*nth_user_message*/ 0,
@@ -1084,6 +1100,7 @@ mod tests {
 
         assert_eq!(
             backtrack_revert_before_turn_id(
+                MentionProjection::Unchanged,
                 &mut turns.clone(),
                 &[],
                 /*nth_user_message*/ 1,
@@ -1099,6 +1116,7 @@ mod tests {
         );
         assert_eq!(
             backtrack_revert_before_turn_id(
+                MentionProjection::Unchanged,
                 &mut turns,
                 &[start_item],
                 /*nth_user_message*/ 1,
@@ -1170,6 +1188,7 @@ mod tests {
 
         assert_eq!(
             backtrack_revert_before_turn_id(
+                MentionProjection::Unchanged,
                 &mut turns,
                 &[],
                 /*nth_user_message*/ 0,
@@ -1178,6 +1197,30 @@ mod tests {
             .expect("the visible prompt after a nested review should resolve"),
             "turn-2".to_string()
         );
+    }
+
+    #[test]
+    fn backtrack_matches_the_display_before_restoring_a_question_for_editing() {
+        let mut selected = turn("t", TurnStatus::Completed, /*user_messages*/ 1);
+        let ThreadItemPayload::UserMessage { content, .. } = &mut selected.items[0].payload else {
+            unreachable!()
+        };
+        *content = vec![UserInput::Text {
+            text: r#"<send_user_message_question_reply>{"questionItemId":"a","question":"Use $prompt?","answer":"No, use $other"}</send_user_message_question_reply>"#.into(),
+            text_elements: Vec::new(),
+        }];
+        let mut visible = prompt("> Use $prompt?\n\nNo, use $other");
+        backtrack_revert_before_turn_id(
+            MentionProjection::Unchanged,
+            &mut vec![selected],
+            &[],
+            /*nth_user_message*/ 0,
+            &mut visible,
+        )
+        .unwrap();
+        assert_eq!(visible.text, "> Re: Use $prompt?\n\nNo, use $other");
+        let mentions = codex_skills::extract_tool_mentions(&visible.text);
+        assert_eq!(mentions.plain_names().collect::<Vec<_>>(), ["other"]);
     }
 
     #[test]
@@ -1213,6 +1256,7 @@ mod tests {
 
         assert_eq!(
             backtrack_revert_before_turn_id(
+                MentionProjection::Unchanged,
                 &mut turns,
                 &[],
                 /*nth_user_message*/ 1,

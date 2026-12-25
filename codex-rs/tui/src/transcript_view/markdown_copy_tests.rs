@@ -2,6 +2,7 @@ use super::*;
 use crate::clipboard_copy::CopyFormat;
 use crate::history_cell::AgentMarkdownCell;
 use crate::history_cell::HistoryCell;
+use crate::markdown_render::preferences;
 use pretty_assertions::assert_eq;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -136,6 +137,7 @@ fn inline_code_selection_copies_only_selected_content() {
     for (source, selected) in [
         ("before `something` after", "something"),
         ("before `something` after", "some"),
+        ("- # Reading\n  `gauge` value", "aug"),
         ("before `something` after", "thing"),
         ("before `closeRequested_` after", "Requested"),
         ("before ``a`b`` after", "a`"),
@@ -259,7 +261,7 @@ fn inline_boundaries_preserve_selected_text_and_formatting() {
 
 #[test]
 fn lists_keep_nesting_and_paragraphs_without_sibling_spacers() {
-    let source = "3. first item long enough to wrap\n4. second item\n   - nested `code`\n\n     another paragraph\n   - next nested\n5. final item\n\nOutside.";
+    let source = "3. first item long enough to wrap\n4. second item\n   - nested `code`\n\n     another paragraph\n   - next nested\n5. final item\n\nOutside.\n\n- # Reading\n  `gauge` value";
     let mut copies = Vec::new();
     for width in [24, 80] {
         let layout = markdown_layout(source, width);
@@ -891,7 +893,7 @@ fn selected_list_and_code_containers_keep_their_structure() {
 
 #[test]
 fn file_ranges_keep_hidden_destinations_when_copying_markdown() {
-    crate::markdown_render::preferences::set_document_links(/*enabled*/ true);
+    preferences::set_document_links(preferences::DocumentLinks::Local);
     for dest in ["./src/search.ts#L42-L44", "./src/search.ts:42:5-44:10"] {
         let link = format!("[src/search.ts:42-44](<{dest}>)");
         for source in [&link, &format!("| Location |\n|---|\n| {link} |")] {

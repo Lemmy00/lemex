@@ -57,6 +57,7 @@ mod daemon_update_recovery;
 mod daybreak_access;
 mod dynamic_tools;
 mod environment_add;
+mod environment_attach;
 mod environment_info;
 mod environment_status;
 mod exec_server_test_support;
@@ -120,6 +121,7 @@ mod plugin_read;
 mod plugin_reconcile;
 mod plugin_search;
 mod plugin_share;
+mod plugin_test_support;
 mod plugin_uninstall;
 mod process_exec;
 mod projects;
@@ -179,6 +181,7 @@ mod thread_shell_command;
 mod thread_start;
 mod thread_status;
 mod thread_timeline;
+mod thread_turn_metadata;
 mod thread_unarchive;
 mod thread_unload;
 mod thread_unsubscribe;
@@ -194,3 +197,9 @@ mod workspace_routing;
 
 mod user_verification;
 mod user_verification_mcp;
+
+fn local_file(path: &std::path::Path) -> codex_utils_path_uri::EnvironmentPathUri {
+    let path =
+        codex_utils_path_uri::PathUri::from_host_native_path(path).expect("absolute test path");
+    codex_utils_path_uri::EnvironmentPathUri::new("local".into(), path).expect("local file URI")
+}

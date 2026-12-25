@@ -47,10 +47,15 @@ pub(super) fn observation_budget(
 }
 
 pub(super) fn execute_request(request: proto::ExecuteRequest) -> Result<ExecuteRequest, Status> {
-    validation::identifier(&request.tool_call_id, "tool call ID")?;
+    validation::identifier_with_limit(
+        &request.tool_call_id,
+        "tool call ID",
+        proto::MAX_TOOL_CALL_ID_BYTES,
+    )?;
     Ok(ExecuteRequest {
         tool_call_id: request.tool_call_id,
         source: request.source,
+        namespace_instructions: request.namespace_instructions,
         enabled_tools: request
             .enabled_tools
             .into_iter()
@@ -85,6 +90,7 @@ fn tool_definition(definition: proto::ToolDefinition) -> Result<ToolDefinition, 
             }
         },
         input_schema: json_field(definition.input_schema_json, "input schema")?,
+        signature: definition.signature,
         input_schema_max_bytes: None,
         output_schema: json_field(definition.output_schema_json, "output schema")?,
     })
@@ -96,7 +102,7 @@ pub(super) fn tool_result(result: &proto::ToolCallSucceeded) -> Result<CodeModeT
         Status::invalid_argument(format!("invalid code-mode tool output JSON: {error}"))
     })?;
     Ok(match result.result_format() {
-        proto::ToolResultFormat::Json => CodeModeToolResult::Json(value),
+        proto::ToolResultFormat::JsonOrUnspecified => CodeModeToolResult::Json(value),
         proto::ToolResultFormat::McpCallToolResult => CodeModeToolResult::McpCallToolResult(value),
     })
 }

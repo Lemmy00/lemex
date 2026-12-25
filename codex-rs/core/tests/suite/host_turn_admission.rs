@@ -4,17 +4,22 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::suite::agent_control::HostRuntime;
 use anyhow::Context;
 use anyhow::Result;
+use assert_matches::assert_matches;
 use codex_core::AgentExecutionGuard;
 use codex_core::AgentRef;
+use codex_core::AgentRuntimeOwnership;
 use codex_core::AgentSessionReader;
 use codex_core::AgentTurnAdmission;
 use codex_core::AgentTurnAdmissionRequest;
 use codex_core::CodexThread;
+use codex_core::InheritedSessionId;
 use codex_core::SteerSubmission;
 use codex_core::SuspendTurnOutcome;
 use codex_core::TurnAdmissionState;
+use codex_core::TurnInput;
 use codex_core::TurnInputRequest;
 use codex_core::TurnInputSubmission;
 use codex_extension_api::ExtensionData;
@@ -24,6 +29,8 @@ use codex_extension_api::TurnStartInput;
 use codex_extension_api::TurnStartPhase;
 use codex_features::Feature;
 use codex_history::RolloutItem;
+use codex_protocol::AgentPath;
+use codex_protocol::ResponseItemId;
 use codex_protocol::dynamic_tools::DynamicToolFunctionSpec;
 use codex_protocol::dynamic_tools::DynamicToolResponse;
 use codex_protocol::dynamic_tools::DynamicToolSpec;
@@ -36,10 +43,14 @@ use codex_protocol::models::input_text;
 use codex_protocol::protocol::AdditionalContextEntry;
 use codex_protocol::protocol::AdditionalContextKind;
 use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::InterAgentCommunication;
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::ReviewRequest;
 use codex_protocol::protocol::ReviewTarget;
+use codex_protocol::protocol::SessionSource;
+use codex_protocol::protocol::SubAgentSource;
+use codex_protocol::protocol::ThreadSource;
 use codex_protocol::user_input::UserInput;
 use codex_thread_store::LoadThreadHistoryParams;
 use core_test_support::ThreadIdle;
@@ -56,6 +67,7 @@ use core_test_support::wait_for_successful_turn;
 use futures::future::BoxFuture;
 use pretty_assertions::assert_eq;
 use serde_json::json;
+use test_case::test_case;
 use tokio::sync::Notify;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
@@ -64,7 +76,7 @@ use wiremock::MockServer;
 
 type Decision = oneshot::Sender<CodexResult<AgentExecutionGuard>>;
 type Attempt = (AgentTurnAdmissionRequest, Decision);
-struct HostAdmission(mpsc::UnboundedSender<Attempt>);
+pub(in crate::suite) struct HostAdmission(pub(in crate::suite) mpsc::UnboundedSender<Attempt>);
 
 fn with_idle_notifications(builder: TestCodexBuilder) -> TestCodexBuilder {
     let mut extensions = ExtensionRegistryBuilder::<codex_core::config::Config>::new();
@@ -86,6 +98,7 @@ fn hold_tool() -> DynamicToolSpec {
         name: "hold_turn".into(),
         description: "Wait for the test to release this turn.".into(),
         input_schema: json!({"type": "object", "properties": {}}),
+        output_schema: None,
         defer_loading: false,
     })
 }
@@ -107,6 +120,7 @@ impl AgentTurnAdmission for HostAdmission {
 struct PendingRosterRead {
     turn_start_entered: Notify,
     roster_read_entered: Notify,
+    release: CancellationToken,
 }
 
 impl TurnLifecycleContributor for PendingRosterRead {
@@ -151,7 +165,8 @@ impl AgentSessionReader for PendingRosterRead {
     fn children(&self) -> BoxFuture<'_, CodexResult<Vec<AgentRef>>> {
         Box::pin(async {
             self.roster_read_entered.notify_one();
-            std::future::pending().await
+            self.release.cancelled().await;
+            Ok(Vec::new())
         })
     }
 }
@@ -161,7 +176,13 @@ async fn root_with_admission(
     mut builder: TestCodexBuilder,
     session_reader: Option<Arc<dyn AgentSessionReader>>,
 ) -> Result<(TestCodex, mpsc::UnboundedReceiver<Attempt>)> {
-    let mut test = builder.build_with_auto_env(server).await?;
+    install_host_admission(builder.build_with_auto_env(server).await?, session_reader).await
+}
+
+async fn install_host_admission(
+    mut test: TestCodex,
+    session_reader: Option<Arc<dyn AgentSessionReader>>,
+) -> Result<(TestCodex, mpsc::UnboundedReceiver<Attempt>)> {
     let mut options = test.start_thread_options().await;
     let (attempts, requests) = mpsc::unbounded_channel();
     let admission: Arc<dyn AgentTurnAdmission> = Arc::new(HostAdmission(attempts));
@@ -257,7 +278,10 @@ async fn steered_audio_keeps_bytes_captured_while_admission_is_pending() -> Resu
             turn_id.clone(),
         )
         .await?;
-    assert_eq!(submission, SteerSubmission::Steered { turn_id });
+    assert_matches!(
+        submission,
+        SteerSubmission::Steered { turn_id: actual, user_item_uuid: Some(_) } if actual == turn_id
+    );
     std::fs::remove_file(path)?;
     assert!(decision.send(Ok(AgentExecutionGuard::new(()))).is_ok());
     wait_for_successful_turn(&test.codex).await;
@@ -420,34 +444,72 @@ async fn controller_root_is_admitted_without_a_host_guard() -> Result<()> {
     Ok(())
 }
 
+const SUBMIT_HOOK_RAN: &str = "submit-hook-ran";
+
+#[test_case(false, Op::Interrupt; "blocking submit hook")]
+#[test_case(true, Op::Interrupt; "async submit hook")]
+#[test_case(false, Op::Compact; "replacement with a blocking submit hook")]
+#[test_case(true, Op::Compact; "replacement with an async submit hook")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn interrupt_before_admission_skips_submit_hook_and_uninspected_prompt() -> Result<()> {
+async fn settles_the_submit_hook_before_admission(asynchronous: bool, stop: Op) -> Result<()> {
     skip_if_no_network!(Ok(()));
     let server = responses::start_mock_server().await;
-    let builder = test_codex()
-        .with_pre_build_hook(|home| {
+    let mut builder = test_codex()
+        .with_pre_build_hook(move |home| {
+            let command = format!(r#"echo {{}} > "{}""#, home.join(SUBMIT_HOOK_RAN).display());
             let hooks = json!({"hooks": {"UserPromptSubmit": [{"hooks": [
-                {"type": "command", "command": "echo {}"}
+                {"type": "command", "command": command, "async": asynchronous}
             ]}]}});
-            std::fs::write(home.join("hooks.json"), hooks.to_string()).unwrap();
+            std::fs::write(home.join("hooks.json"), hooks.to_string())
+                .expect("write UserPromptSubmit hook");
         })
+        .with_config(trust_discovered_hooks)
         .with_config(|config| {
-            trust_discovered_hooks(config);
             config
                 .features
                 .enable(Feature::MultiAgentV2)
                 .expect("enable multi-agent V2");
         });
+    // The home hook runs on the app host and needs a working directory there.
     let (test, mut attempts) =
-        root_with_admission(&server, builder, /*session_reader*/ None).await?;
+        install_host_admission(builder.build(&server).await?, /*session_reader*/ None).await?;
     let interrupted = "Interrupted before inspection.";
     let (turn_id, _pending) = start(&test, &mut attempts, interrupted).await?;
-    test.codex.submit(Op::Interrupt).await?;
+    let replace = matches!(stop, Op::Compact);
+    let stop_id = test.codex.submit(stop).await?;
+    let mut inspected = Vec::new();
     wait_for_event(&test.codex, |event| {
-        assert!(!matches!(event, EventMsg::HookStarted(_)), "{event:?}");
+        if let EventMsg::HookStarted(start) = event {
+            inspected.push(start.turn_id.clone());
+        }
         matches!(event, EventMsg::TurnAborted(done) if done.turn_id.as_ref() == Some(&turn_id))
     })
     .await;
+    if replace && !asynchronous {
+        assert_eq!(inspected, [Some(turn_id)]);
+    } else {
+        assert!(inspected.is_empty(), "{inspected:?}");
+    }
+    if replace {
+        // Async handlers don't emit HookStarted. Observe the hook itself
+        // before submitting the follow-up that runs the same hook.
+        core_test_support::fs_wait::wait_for_path_exists(
+            test.codex_home_path().join(SUBMIT_HOOK_RAN),
+            Duration::from_secs(10),
+        )
+        .await?;
+        let (request, _pending_compaction) =
+            tokio::time::timeout(Duration::from_secs(10), attempts.recv())
+                .await
+                .context("timed out waiting for compact admission")?
+                .context("admission provider dropped")?;
+        assert_eq!(request.turn_id, stop_id);
+        test.codex.submit(Op::Interrupt).await?;
+        wait_for_event(&test.codex, |event| {
+            matches!(event, EventMsg::TurnAborted(done) if done.turn_id.as_ref() == Some(&stop_id))
+        })
+        .await;
+    }
 
     let model = responses::mount_sse_once(
         &server,
@@ -456,18 +518,23 @@ async fn interrupt_before_admission_skips_submit_hook_and_uninspected_prompt() -
     .await;
     let (turn_id, grant) = start(&test, &mut attempts, "Continue.").await?;
     assert!(grant.send(Ok(AgentExecutionGuard::new(()))).is_ok());
-    wait_for_event(&test.codex, |event| {
-        matches!(event, EventMsg::HookStarted(start) if start.turn_id.as_ref() == Some(&turn_id))
-    })
-    .await;
+    if !asynchronous {
+        wait_for_event(&test.codex, |event| {
+            matches!(event, EventMsg::HookStarted(start) if start.turn_id.as_ref() == Some(&turn_id))
+        })
+        .await;
+    }
     wait_for_successful_turn(&test.codex).await;
     assert_eq!(
         test.codex.multi_agent_version(),
         Some(MultiAgentVersion::V2)
     );
     let input = model.single_request().message_input_texts("user");
-    assert!(input.iter().any(|text| text == "Continue."));
-    assert!(input.iter().all(|text| text != interrupted));
+    assert_eq!(input.iter().filter(|text| *text == "Continue.").count(), 1);
+    assert_eq!(
+        input.iter().filter(|text| *text == interrupted).count(),
+        usize::from(replace)
+    );
     assert!(
         input
             .iter()
@@ -475,6 +542,223 @@ async fn interrupt_before_admission_skips_submit_hook_and_uninspected_prompt() -
     );
     assert!(input.iter().all(|text| !text.contains("<subagents>")));
     test.codex.shutdown_and_wait().await?;
+    Ok(())
+}
+
+#[test_case(false; "native")]
+#[test_case(true; "hosted")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn followup_task_then_send_message_reaches_worker_in_order(hosted: bool) -> Result<()> {
+    let server = responses::start_mock_server().await;
+    let mock = responses::mount_sse_sequence(
+        &server,
+        vec![
+            responses::sse(vec![
+                responses::ev_response_created("work"),
+                responses::ev_function_call("hold", "hold_turn", "{}"),
+                responses::ev_completed("work"),
+            ]),
+            responses::sse_completed("done"),
+        ],
+    )
+    .await;
+    let test = test_codex()
+        .with_model("gpt-5.4")
+        .build_with_auto_env(&server)
+        .await?;
+    let worker = AgentPath::try_from("/root/worker").expect("valid path");
+    let mut options = test.start_thread_options().await;
+    options.config.features.enable(Feature::MultiAgentV2)?;
+    options.config.multi_agent_v2.disable_native_tools = hosted;
+    options.thread_source = Some(ThreadSource::Subagent);
+    options.session_source = Some(if hosted {
+        options
+            .thread_extension_init
+            .insert(AgentRuntimeOwnership::Host);
+        options
+            .thread_extension_init
+            .insert(Arc::new(HostRuntime) as Arc<dyn AgentTurnAdmission>);
+        options
+            .thread_extension_init
+            .insert(InheritedSessionId(test.session_configured.session_id));
+        SessionSource::Custom("host".into())
+    } else {
+        SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+            parent_thread_id: test.session_configured.thread_id,
+            depth: 1,
+            agent_path: Some(worker.clone()),
+            agent_nickname: None,
+            agent_role: None,
+        })
+    });
+    options.dynamic_tools = vec![hold_tool()];
+    let child = test.thread_manager.start_thread(options).await?.thread;
+    submit(&child, "Work").await?;
+    wait_for_event(
+        &child,
+        |event| matches!(event, EventMsg::DynamicToolCallRequest(call) if call.call_id == "hold"),
+    )
+    .await;
+
+    // Native delivery sends both through the mailbox. Hosts submit followup_task as
+    // typed turn input and inject send_message as an already formatted Responses item.
+    let task = InterAgentCommunication::new(
+        AgentPath::root(),
+        worker.clone(),
+        vec![],
+        "Check main".into(),
+        /*trigger_turn*/ true,
+    );
+    assert_eq!(
+        child
+            .start_or_steer_turn(TurnInputRequest::new(TurnInput::InterAgentCommunication(
+                task
+            )))
+            .await?,
+        TurnInputSubmission::Accepted
+    );
+    let mut correction = InterAgentCommunication::new(
+        AgentPath::root(),
+        worker,
+        vec![],
+        "Message Type: MESSAGE\nTask name: /root/worker\nSender: /root\nPayload:\nUse release instead".into(),
+        /*trigger_turn*/ false,
+    );
+    correction.id = Some(ResponseItemId::with_suffix("amsg", "correction"));
+    child
+        .inject_response_items(vec![correction.to_model_input_item()])
+        .await?;
+    if hosted {
+        // A retry while the follow-up is still queued must not repeat its correction.
+        child
+            .inject_response_items(vec![correction.to_model_input_item()])
+            .await?;
+    }
+    child
+        .submit(Op::DynamicToolResponse {
+            id: "hold".into(),
+            response: DynamicToolResponse {
+                content_items: vec![],
+                success: true,
+            },
+        })
+        .await?;
+    wait_for_successful_turn(&child).await;
+    child.shutdown_and_wait().await?;
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 2);
+    let mail = requests[1].inputs_of_type("agent_message");
+    let order: Vec<_> = mail
+        .iter()
+        .map(|item| {
+            item["content"][0]["text"]
+                .as_str()
+                .expect("plaintext agent message")
+        })
+        .collect();
+    assert_eq!(
+        order,
+        [
+            "Message Type: NEW_TASK\nTask name: /root/worker\nSender: /root\nPayload:\nCheck main",
+            correction.content.as_str(),
+        ]
+    );
+    assert_eq!(mail[1]["id"], "amsg_correction");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_correction_survives_worker_shutdown_and_resume() -> Result<()> {
+    let server = responses::start_mock_server().await;
+    let model = responses::mount_sse_sequence(
+        &server,
+        vec![
+            responses::sse(vec![
+                responses::ev_response_created("work"),
+                responses::ev_function_call("hold", "hold_turn", "{}"),
+                responses::ev_completed("work"),
+            ]),
+            responses::sse_completed("continued"),
+        ],
+    )
+    .await;
+    let test = test_codex()
+        .with_model("gpt-5.4")
+        .build_with_auto_env(&server)
+        .await?;
+    let worker_options = async || {
+        let mut options = test.start_thread_options().await;
+        options
+            .config
+            .features
+            .enable(Feature::MultiAgentV2)
+            .expect("enable multi-agent");
+        options.config.multi_agent_v2.disable_native_tools = true;
+        options.thread_source = Some(ThreadSource::Subagent);
+        options.session_source = Some(SessionSource::Custom("host".into()));
+        options
+            .thread_extension_init
+            .insert(AgentRuntimeOwnership::Host);
+        options
+            .thread_extension_init
+            .insert(Arc::new(HostRuntime) as Arc<dyn AgentTurnAdmission>);
+        options.dynamic_tools = vec![hold_tool()];
+        options
+    };
+    let mut options = worker_options().await;
+    options
+        .thread_extension_init
+        .insert(InheritedSessionId(test.session_configured.session_id));
+    let worker = test.thread_manager.start_thread(options).await?;
+    let task = |text: &str| {
+        TurnInputRequest::new(TurnInput::InterAgentCommunication(
+            InterAgentCommunication::new(
+                AgentPath::root(),
+                AgentPath::try_from("/root/worker").expect("worker path"),
+                vec![],
+                text.to_owned(),
+                /*trigger_turn*/ true,
+            ),
+        ))
+    };
+    worker.thread.start_or_steer_turn(task("Work")).await?;
+    wait_for_event(
+        &worker.thread,
+        |event| matches!(event, EventMsg::DynamicToolCallRequest(call) if call.call_id == "hold"),
+    )
+    .await;
+    assert_eq!(
+        worker
+            .thread
+            .start_or_steer_turn(task("Check main"))
+            .await?,
+        TurnInputSubmission::Accepted
+    );
+    let correction = json!({
+        "type": "agent_message", "id": "amsg_correction", "author": "/root", "recipient": "/root/worker",
+        "content": [{"type": "input_text", "text": "Use release instead"}]
+    });
+    worker
+        .thread
+        .inject_response_items(vec![serde_json::from_value(correction.clone())?])
+        .await?;
+    // Stop before the tool can return, then load the worker from durable history.
+    worker.thread.shutdown_and_wait().await?;
+    let path = worker.thread.rollout_path().expect("worker rollout");
+    test.thread_manager.remove_thread(&worker.thread_id).await;
+    let mut options = worker_options().await;
+    options.initial_history = codex_rollout::RolloutRecorder::get_rollout_history(&path).await?;
+    let resumed = test.thread_manager.start_thread(options).await?.thread;
+    resumed.start_or_steer_turn(task("Continue")).await?;
+    wait_for_successful_turn(&resumed).await;
+    resumed.shutdown_and_wait().await?;
+    let corrections: Vec<_> = model.requests()[1]
+        .inputs_of_type("agent_message")
+        .into_iter()
+        .filter(|item| item["id"] == "amsg_correction")
+        .map(responses::strip_metadata_from_json)
+        .collect();
+    assert_eq!(corrections, [correction]);
     Ok(())
 }
 
@@ -566,6 +850,76 @@ async fn injected_child_final_survives_parent_interrupt() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_suspension_can_retry_after_roster_read() -> Result<()> {
+    let server = responses::start_mock_server().await;
+    let model = responses::mount_sse_once(
+        &server,
+        responses::sse(vec![
+            responses::ev_response_created("work"),
+            responses::ev_function_call("hold", "hold_turn", "{}"),
+            responses::ev_completed("work"),
+        ]),
+    )
+    .await;
+    let builder = test_codex().with_config(|config| {
+        config
+            .features
+            .enable(Feature::MultiAgentV2)
+            .expect("enable multi-agent V2");
+        config.multi_agent_v2.disable_native_tools = true;
+    });
+    let roster = Arc::new(PendingRosterRead::default());
+    let (test, mut attempts) = root_with_admission(&server, builder, Some(roster.clone())).await?;
+    let prompt = "Keep this prompt across handoff.";
+    let (turn_id, grant) = start(&test, &mut attempts, prompt).await?;
+    assert_eq!(
+        test.codex.suspend_turn_and_shutdown().await?,
+        SuspendTurnOutcome::UnsupportedTask
+    );
+    assert!(grant.send(Ok(AgentExecutionGuard::new(()))).is_ok());
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        roster.roster_read_entered.notified(),
+    )
+    .await?;
+    assert!(test.codex.interrupted_turn().await.is_none());
+    assert_eq!(
+        test.codex.suspend_turn_and_shutdown().await?,
+        SuspendTurnOutcome::UnsupportedTask
+    );
+    roster.release.cancel();
+    wait_for_event(
+        &test.codex,
+        |event| matches!(event, EventMsg::DynamicToolCallRequest(call) if call.call_id == "hold"),
+    )
+    .await;
+    assert!(model.single_request().body_contains_text(prompt));
+    assert_eq!(
+        test.codex.suspend_turn_and_shutdown().await?,
+        SuspendTurnOutcome::Suspended {
+            turn_id: turn_id.clone()
+        }
+    );
+    let history = test
+        .thread_store
+        .load_latest_model_context(LoadThreadHistoryParams {
+            thread_id: test.session_configured.thread_id,
+            include_archived: false,
+        })
+        .await?;
+    assert!(history.items.iter().any(|item| {
+        matches!(item, RolloutItem::TurnContext(ctx) if ctx.turn_id.as_ref() == Some(&turn_id))
+    }));
+    let expected = vec![input_text(prompt)];
+    assert!(history.items.iter().any(|item| {
+        matches!(item, RolloutItem::ResponseItem(item)
+            if matches!(&item.item, ResponseItem::Message { role, content, .. }
+                if role == "user" && content == &expected))
+    }));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn suspending_root_during_admission_preserves_the_recoverable_prompt() -> Result<()> {
     skip_if_no_network!(Ok(()));
     let server = responses::start_mock_server().await;
@@ -597,11 +951,13 @@ async fn tree_suspension_leaves_an_ephemeral_turn_running() -> Result<()> {
     Ok(())
 }
 
-#[test_case::test_case(/*before_roster*/ true; "before roster preparation")]
-#[test_case::test_case(/*before_roster*/ false; "during roster read")]
+#[test_case::test_case(/*before_roster*/ true, /*with_instructions*/ false; "before roster preparation")]
+#[test_case::test_case(/*before_roster*/ false, /*with_instructions*/ false; "during roster read")]
+#[test_case::test_case(/*before_roster*/ false, /*with_instructions*/ true; "during roster read with instructions")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn suspending_root_with_host_roster_preserves_the_recoverable_prompt(
     before_roster: bool,
+    with_instructions: bool,
 ) -> Result<()> {
     skip_if_no_network!(Ok(()));
     let server = responses::start_mock_server().await;
@@ -622,6 +978,11 @@ async fn suspending_root_with_host_roster_preserves_the_recoverable_prompt(
     } else {
         (builder, &roster.roster_read_entered)
     };
+    let builder = builder.with_pre_build_hook(move |home| {
+        if with_instructions {
+            std::fs::write(home.join("AGENTS.md"), "Project guidance.").expect("write AGENTS.md");
+        }
+    });
     let (test, mut attempts) = root_with_admission(&server, builder, Some(roster.clone())).await?;
     test.codex
         .thread_extension_data()
@@ -768,15 +1129,17 @@ async fn denied_review_exits_review_mode() -> Result<()> {
         .await?
         .context("review admission provider dropped")?;
     deny(decision);
-    wait_for_event(&test.codex, |event| {
-        matches!(event, EventMsg::ItemCompleted(done)
-        if matches!(done.item, TurnItem::ExitedReviewMode(_)))
+    let mut exited = false;
+    let terminal = wait_for_event(&test.codex, |event| {
+        if let EventMsg::ItemCompleted(done) = event {
+            assert!(!matches!(done.item, TurnItem::UserMessage(_)), "{event:?}");
+            exited |= matches!(done.item, TurnItem::ExitedReviewMode(_));
+        }
+        is_terminal(event)
     })
     .await;
-    assert_denied(
-        &wait_for_event(&test.codex, is_terminal).await,
-        &review.turn_id,
-    );
+    assert!(exited);
+    assert_denied(&terminal, &review.turn_id);
     wait_for_idle(&test).await;
     assert!(
         responses::received_responses_requests(&server)

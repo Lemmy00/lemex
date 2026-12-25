@@ -43,6 +43,11 @@ runs:
       with:
         targets: ${{ inputs.target }}
 
+    - name: Verify Lemex native advisory mitigation
+      if: contains(inputs.binaries, 'lemex')
+      shell: bash
+      run: python3 .github/scripts/verify_lemex_release_toolchains.py --rustc
+
     - name: Use hermetic Cargo home (musl)
       if: ${{ runner.os == 'Linux' }}
       shell: bash

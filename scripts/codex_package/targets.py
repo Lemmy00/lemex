@@ -52,12 +52,16 @@ class PackageInputs:
     codex_windows_sandbox_setup_bin: Path | None
 
 
+_LEMEX_PACKAGE = PackageVariant(
+    # The on-disk protocol still uses this variant identifier.
+    name="codex",
+    cargo_bin="lemex",
+    executable_stem="lemex",
+)
+
 PACKAGE_VARIANTS: dict[str, PackageVariant] = {
-    "codex": PackageVariant(
-        name="codex",
-        cargo_bin="codex",
-        executable_stem="codex",
-    ),
+    "lemex": _LEMEX_PACKAGE,
+    "codex": _LEMEX_PACKAGE,
     "codex-app-server": PackageVariant(
         name="codex-app-server",
         cargo_bin="codex-app-server",

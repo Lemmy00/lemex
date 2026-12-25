@@ -114,7 +114,9 @@ clearTimeout(earlyTimer); setTimeout(() => {}, 60000);
             stored_values: HashMap::new(),
             stored_value_writes: HashMap::new(),
             enabled_tools: Arc::from([Arc::new(EnabledToolMetadata {
+                signature: None,
                 global_name: "echo".into(),
+                namespace_instructions: None,
                 description: String::new(),
                 tool_name,
                 kind: CodeModeToolKind::Function,

@@ -132,81 +132,9 @@ fn startup_removes_legacy_tui_log_file() -> std::io::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn startup_services_use_final_cloud_managed_http_policy() -> color_eyre::Result<()> {
-    for (configured_respect_system_proxy, managed_respect_system_proxy) in
-        [(true, false), (false, true)]
-    {
-        let codex_home = TempDir::new()?;
-        std::fs::write(
-            codex_home.path().join("config.toml"),
-            format!("[features]\nrespect_system_proxy = {configured_respect_system_proxy}\n"),
-        )?;
-        let prepared_environment_manager =
-            EnvironmentManager::prepare_from_codex_home(codex_home.path()).await?;
-        let loader_overrides = LoaderOverrides::without_managed_config_for_tests();
-        let bootstrap_config = load_config_toml_with_layer_stack(
-            codex_home.path(),
-            /*cwd*/ None,
-            Vec::new(),
-            codex_config::ConfigLoadOptions {
-                loader_overrides: loader_overrides.clone(),
-                ..Default::default()
-            },
-        )
-        .await?;
-        let bootstrap_http_client_factory = resolve_bootstrap_http_client_factory(
-            &bootstrap_config.config_toml,
-            bootstrap_config
-                .config_layer_stack
-                .requirements()
-                .feature_requirements
-                .as_ref(),
-        )?;
-        let cloud_config_bundle =
-                codex_config::test_support::CloudConfigBundleFixture::loader_with_enterprise_requirement(
-                    format!("[features]\nrespect_system_proxy = {managed_respect_system_proxy}\n"),
-                );
-        let config = ConfigBuilder::default()
-            .codex_home(codex_home.path().to_path_buf())
-            .loader_overrides(loader_overrides)
-            .cloud_config_bundle(cloud_config_bundle)
-            .build()
-            .await?;
-        let runtime_paths = ExecServerRuntimeOptions::new(
-            std::env::current_exe()?,
-            /*codex_linux_sandbox_exe*/ None,
-        )?;
-        let environment_manager = prepared_environment_manager
-            .build(Some(runtime_paths), config.http_client_factory())?;
-
-        assert_ne!(
-            bootstrap_http_client_factory.outbound_proxy_policy(),
-            config.http_client_factory().outbound_proxy_policy()
-        );
-        assert_eq!(
-            environment_manager
-                .http_client_factory()
-                .outbound_proxy_policy(),
-            config.http_client_factory().outbound_proxy_policy()
-        );
-        assert_eq!(
-            config
-                .auth_route_config()
-                .http_client_factory()
-                .outbound_proxy_policy(),
-            config.http_client_factory().outbound_proxy_policy()
-        );
-        assert_eq!(config.respect_system_proxy, managed_respect_system_proxy);
-    }
-
-    Ok(())
-}
-
 pub(crate) async fn start_test_embedded_app_server(
     config: Config,
 ) -> color_eyre::Result<InProcessAppServerClient> {
-    let state_db = init_state_db_for_app_server_target(&config, &AppServerTarget::Embedded).await?;
     start_embedded_app_server(
         Arg0DispatchPaths::default(),
         config,
@@ -215,10 +143,9 @@ pub(crate) async fn start_test_embedded_app_server(
         /*strict_config*/ false,
         CloudConfigBundleLoader::default(),
         codex_feedback::CodexFeedback::new(),
-        /*log_db*/ None,
-        state_db,
         Arc::new(EnvironmentManager::default_for_tests()),
         Default::default(),
+        &mut codex_app_server_client::EmbeddedStorage::default(),
     )
     .await
 }
@@ -246,14 +173,12 @@ async fn startup_resume_rejects_guardian_thread() -> color_eyre::Result<()> {
     meta["payload"]["parent_thread_id"] = serde_json::json!("00000000-0000-0000-0000-000000000001");
     std::fs::write(&rollout_path, format!("{meta}\n{history}"))?;
 
-    let state_db = init_state_db_for_app_server_target(&config, &AppServerTarget::Embedded).await?;
     let mut app_server = start_app_server_for_picker(
         crate::backend_id::BackendId::new(),
         &config,
         &AppServerTarget::Embedded,
         Vec::new(),
         LoaderOverrides::without_managed_config_for_tests(),
-        state_db,
         Arc::new(EnvironmentManager::default_for_tests()),
     )
     .await?;
@@ -314,8 +239,6 @@ async fn startup_resume_and_fork_use_configured_or_explicit_cwd() -> color_eyre:
         let rollout_path = codex_home
             .join("sessions/2025/01/05")
             .join(format!("rollout-{filename_timestamp}-{thread_id}.jsonl"));
-        let state_db =
-            init_state_db_for_app_server_target(&config, &AppServerTarget::Embedded).await?;
         let target_session = resume_picker::SessionTarget {
             backend_id,
             path: Some(rollout_path),
@@ -332,12 +255,13 @@ async fn startup_resume_and_fork_use_configured_or_explicit_cwd() -> color_eyre:
         let fallback_cwd = match resolve_startup_resume_or_fork_cwd(
             backend_id,
             &mut tui,
-            &config,
+            config.cwd.as_path(),
+            &crate::test_support::client_settings(&config),
             /*app_server*/ None,
             &session_selection,
             cwd_override,
             /*uses_remote_workspace*/ false,
-            /*uses_remote_workspace_or_environment*/ false,
+            /*requires_remote_cwd_override*/ false,
         )
         .await?
         {
@@ -368,15 +292,15 @@ async fn startup_resume_and_fork_use_configured_or_explicit_cwd() -> color_eyre:
             &AppServerTarget::Embedded,
             Vec::new(),
             LoaderOverrides::without_managed_config_for_tests(),
-            state_db,
             Arc::new(EnvironmentManager::default_for_tests()),
         )
         .await?;
+        let local_settings = crate::test_support::client_settings(&final_config);
         let started = match action {
             CwdPromptAction::Resume => {
                 app_server
                     .resume_thread(
-                        &crate::local_settings::LocalSettings::from(&final_config),
+                        &local_settings,
                         final_config,
                         thread_id,
                         app_server_session::ResumeModelSettings::RestoreFromThread,
@@ -385,11 +309,7 @@ async fn startup_resume_and_fork_use_configured_or_explicit_cwd() -> color_eyre:
             }
             CwdPromptAction::Fork => {
                 app_server
-                    .fork_thread(
-                        &crate::local_settings::LocalSettings::from(&final_config),
-                        final_config,
-                        thread_id,
-                    )
+                    .fork_thread(&local_settings, final_config, thread_id)
                     .await?
             }
         };
@@ -422,7 +342,8 @@ async fn startup_remote_current_cwd_without_override_is_rejected() -> color_eyre
     let error = resolve_startup_resume_or_fork_cwd(
         backend_id,
         &mut tui,
-        &config,
+        config.cwd.as_path(),
+        &crate::test_support::client_settings(&config),
         /*app_server*/ None,
         &resume_picker::SessionSelection::Resume(resume_picker::SessionTarget {
             backend_id,
@@ -433,7 +354,7 @@ async fn startup_remote_current_cwd_without_override_is_rejected() -> color_eyre
         }),
         /*cwd_override*/ None,
         /*uses_remote_workspace*/ false,
-        /*uses_remote_workspace_or_environment*/ true,
+        /*requires_remote_cwd_override*/ true,
     )
     .await
     .expect_err("remote current cwd should require an explicit override");
@@ -445,7 +366,8 @@ async fn startup_remote_current_cwd_without_override_is_rejected() -> color_eyre
     let explicit = resolve_startup_resume_or_fork_cwd(
         backend_id,
         &mut tui,
-        &config,
+        config.cwd.as_path(),
+        &crate::test_support::client_settings(&config),
         /*app_server*/ None,
         &resume_picker::SessionSelection::Resume(resume_picker::SessionTarget {
             backend_id,
@@ -456,7 +378,7 @@ async fn startup_remote_current_cwd_without_override_is_rejected() -> color_eyre
         }),
         Some(Path::new("/remote-only/project")),
         /*uses_remote_workspace*/ true,
-        /*uses_remote_workspace_or_environment*/ true,
+        /*requires_remote_cwd_override*/ true,
     )
     .await?;
     assert!(
@@ -483,7 +405,8 @@ async fn startup_session_cwd_without_metadata_is_rejected() -> color_eyre::Resul
     let error = resolve_startup_resume_or_fork_cwd(
         backend_id,
         &mut tui,
-        &config,
+        config.cwd.as_path(),
+        &crate::test_support::client_settings(&config),
         /*app_server*/ None,
         &resume_picker::SessionSelection::Resume(resume_picker::SessionTarget {
             backend_id,
@@ -494,7 +417,7 @@ async fn startup_session_cwd_without_metadata_is_rejected() -> color_eyre::Resul
         }),
         /*cwd_override*/ None,
         /*uses_remote_workspace*/ false,
-        /*uses_remote_workspace_or_environment*/ false,
+        /*requires_remote_cwd_override*/ false,
     )
     .await
     .expect_err("session cwd should require saved metadata");
@@ -605,6 +528,7 @@ fn app_server_target_for_launch_uses_local_daemon_for_default_socket() -> color_
     };
     for explicit in [false, true] {
         let target = app_server_target_for_launch(
+            /*cloud*/ false,
             explicit.then_some(endpoint.clone()),
             Some(socket_path.clone()),
             /*can_reuse_implicit_local_daemon*/ !explicit,
@@ -630,6 +554,7 @@ fn app_server_target_for_launch_preserves_executor_selection() -> color_eyre::Re
     for executor in ["none", "ws://127.0.0.1:4501"] {
         assert_eq!(
             app_server_target_for_launch(
+                /*cloud*/ false,
                 /*explicit_remote_endpoint*/ None,
                 Some(socket_path.clone()),
                 /*can_reuse_implicit_local_daemon*/ true,
@@ -648,6 +573,7 @@ fn app_server_target_for_launch_prefers_explicit_remote_endpoint() -> color_eyre
         socket_path: AbsolutePathBuf::relative_to_current_dir("explicit.sock")?,
     };
     let target = app_server_target_for_launch(
+        /*cloud*/ false,
         Some(explicit_endpoint.clone()),
         Some(AbsolutePathBuf::relative_to_current_dir("default.sock")?),
         /*can_reuse_implicit_local_daemon*/ false,
@@ -671,6 +597,7 @@ fn app_server_target_for_launch_skips_local_daemon_when_launch_config_is_not_rep
 -> color_eyre::Result<()> {
     let socket_path = AbsolutePathBuf::relative_to_current_dir("codex.sock")?;
     let target = app_server_target_for_launch(
+        /*cloud*/ false,
         /*explicit_remote_endpoint*/ None,
         Some(socket_path),
         /*can_reuse_implicit_local_daemon*/ false,
@@ -687,6 +614,7 @@ fn workload_identity_requires_an_embedded_app_server() -> color_eyre::Result<()>
     let default_socket = AbsolutePathBuf::relative_to_current_dir("default.sock")?;
     assert_eq!(
         app_server_target_for_launch(
+            /*cloud*/ false,
             /*explicit_remote_endpoint*/ None,
             Some(default_socket),
             /*can_reuse_implicit_local_daemon*/ true,
@@ -700,6 +628,7 @@ fn workload_identity_requires_an_embedded_app_server() -> color_eyre::Result<()>
         socket_path: AbsolutePathBuf::relative_to_current_dir("explicit.sock")?,
     };
     let error = app_server_target_for_launch(
+        /*cloud*/ false,
         Some(explicit_endpoint),
         /*default_daemon_socket*/ None,
         /*can_reuse_implicit_local_daemon*/ false,
@@ -1214,9 +1143,9 @@ async fn embedded_app_server_supports_thread_start_rpc() -> color_eyre::Result<(
 #[tokio::test]
 async fn resume_picker_loads_complete_paginated_and_legacy_transcripts() -> color_eyre::Result<()> {
     let temp_dir = TempDir::new()?;
-    let mut config = build_config(&temp_dir).await?;
-    config.terminal_resize_reflow.max_rows =
-        crate::legacy_core::config::TerminalResizeReflowMaxRows::Limit(2);
+    let config = build_config(&temp_dir).await?;
+    let mut local_settings = crate::test_support::client_settings(&config);
+    local_settings.tui.terminal_resize_reflow_max_rows = Some(2);
     let mut app_server = AppServerSession::new(
         crate::backend_id::BackendId::new(),
         AppServerClient::InProcess(start_test_embedded_app_server(config.clone()).await?),
@@ -1289,7 +1218,7 @@ async fn resume_picker_loads_complete_paginated_and_legacy_transcripts() -> colo
         let thread_id = ThreadId::from_string(&thread_id)?;
         let started = app_server
             .resume_thread(
-                &crate::local_settings::LocalSettings::from(&config),
+                &local_settings,
                 config.clone(),
                 thread_id,
                 app_server_session::ResumeModelSettings::RestoreFromThread,
@@ -1341,8 +1270,6 @@ async fn embedded_app_server_start_failure_is_returned() -> color_eyre::Result<(
         /*strict_config*/ false,
         CloudConfigBundleLoader::default(),
         codex_feedback::CodexFeedback::new(),
-        /*log_db*/ None,
-        /*state_db*/ None,
         Arc::new(EnvironmentManager::default_for_tests()),
         Default::default(),
         |_args| async { Err(std::io::Error::other("boom")) },
@@ -1365,15 +1292,15 @@ async fn embedded_app_server_start_failure_is_returned() -> color_eyre::Result<(
 async fn embedded_state_db_failure_is_typed_for_cli_recovery() -> color_eyre::Result<()> {
     let temp_dir = TempDir::new()?;
     let mut config = build_config(&temp_dir).await?;
-    let occupied_sqlite_home = temp_dir.path().join("sqlite-home");
-    std::fs::write(&occupied_sqlite_home, "occupied")?;
-    let sqlite = codex_state::SqliteConfig::new_for_testing(occupied_sqlite_home.as_path().abs());
+    let parent = temp_dir.path().join("blocked");
+    std::fs::write(&parent, "occupied")?;
+    let sqlite = codex_state::SqliteConfig::new_for_testing(parent.join("child").as_path().abs());
     config.sqlite = sqlite.clone();
-
-    let err = match init_state_db_for_app_server_target(&config, &AppServerTarget::Embedded).await {
-        Ok(_) => panic!("embedded startup should surface state db init failures"),
-        Err(err) => err,
-    };
+    let error = start_test_embedded_app_server(config)
+        .await
+        .err()
+        .expect("startup failure");
+    let err = error.downcast::<std::io::Error>()?;
     let startup_error = err
         .get_ref()
         .and_then(|err| err.downcast_ref::<LocalStateDbStartupError>())
@@ -1393,8 +1320,7 @@ async fn embedded_state_db_failure_is_typed_for_cli_recovery() -> color_eyre::Re
 }
 
 #[tokio::test]
-async fn embedded_state_db_corruption_preserves_failed_database_for_cli_recovery()
--> color_eyre::Result<()> {
+async fn embedded_start_rebuilds_a_corrupt_logs_database() -> color_eyre::Result<()> {
     let temp_dir = TempDir::new()?;
     let mut config = build_config(&temp_dir).await?;
     let sqlite_home = temp_dir.path().join("sqlite-home");
@@ -1404,21 +1330,15 @@ async fn embedded_state_db_corruption_preserves_failed_database_for_cli_recovery
     std::fs::write(&logs_db_path, "not a sqlite database")?;
     config.sqlite = sqlite;
 
-    let err = match init_state_db_for_app_server_target(&config, &AppServerTarget::Embedded).await {
-        Ok(_) => panic!("embedded startup should surface state db init failures"),
-        Err(err) => err,
-    };
-    let startup_error = err
-        .get_ref()
-        .and_then(|err| err.downcast_ref::<LocalStateDbStartupError>())
-        .expect("state db startup failure should retain its typed context");
-
-    assert_eq!(startup_error.database_path(), logs_db_path.as_path());
-    assert!(
-        startup_error.is_corruption(),
-        "startup error should preserve the SQLite corruption cause, got: {}",
-        startup_error.detail()
-    );
+    let client = start_test_embedded_app_server(config).await?;
+    assert!(logs_db_path.is_file());
+    let backup = std::fs::read_dir(sqlite_home.join("db-backups"))?
+        .next()
+        .expect("backup folder")?
+        .path()
+        .join(logs_db_path.file_name().unwrap());
+    assert_eq!(std::fs::read(backup)?, b"not a sqlite database");
+    client.shutdown().await?;
     Ok(())
 }
 

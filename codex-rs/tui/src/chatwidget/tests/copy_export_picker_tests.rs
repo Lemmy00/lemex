@@ -81,6 +81,7 @@ async fn copy_export_picker_custom_keys_preserve_payloads_and_composer_draft() {
             text,
             label,
             format,
+            ..
         } => Some((text.to_string(), label, format)),
         _ => None,
     });
@@ -95,17 +96,22 @@ async fn copy_export_picker_custom_keys_preserve_payloads_and_composer_draft() {
     assert!(
         std::iter::from_fn(|| rx.try_recv().ok()).all(|event| !matches!(
             event,
-            AppEvent::ExportTranscript { .. } | AppEvent::OpenTranscriptExportFilePrompt
+            AppEvent::ExportTranscript { .. } | AppEvent::OpenTranscriptExportFilePrompt { .. }
         ))
     );
     chat.show_transcript_export_popup();
     chat.handle_key_event(KeyEvent::from(KeyCode::Down));
     chat.handle_key_event(KeyEvent::from(KeyCode::F(/*n*/ 3)));
     assert!(
-        std::iter::from_fn(|| rx.try_recv().ok())
-            .any(|event| matches!(event, AppEvent::OpenTranscriptExportFilePrompt))
+        std::iter::from_fn(|| rx.try_recv().ok()).any(|event| matches!(
+            event,
+            AppEvent::OpenTranscriptExportFilePrompt {
+                alternative_to: None,
+                loaded_only: false,
+            }
+        ))
     );
-    chat.show_transcript_export_file_prompt();
+    chat.show_transcript_export_file_prompt(/*loaded_only*/ false);
     chat.handle_key_event(KeyEvent::from(KeyCode::Esc));
     assert!(chat.no_modal_or_popup_active());
     assert_eq!(chat.bottom_pane.composer_text(), "Keep this draft");
@@ -114,7 +120,57 @@ async fn copy_export_picker_custom_keys_preserve_payloads_and_composer_draft() {
             .all(|event| !matches!(event, AppEvent::ExportTranscript { .. }))
     );
 
-    chat.show_transcript_export_file_prompt();
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dunce::canonicalize(dir.path()).unwrap();
+    let path = parent.join("notes.md");
+    std::fs::write(&path, "original").unwrap();
+    std::fs::write(dir.path().join("notes-2.md"), "checkpoint").unwrap();
+    let target = crate::app::ExportConflict::new(&path).unwrap();
+    chat.show_transcript_export_conflict(target.clone(), /*loaded_only*/ true);
+    chat.handle_key_event(KeyEvent::from(KeyCode::Down));
+    chat.handle_key_event(KeyEvent::from(KeyCode::F(/*n*/ 3)));
+    let destination = std::iter::from_fn(|| rx.try_recv().ok()).find_map(|event| match event {
+        AppEvent::ExportTranscript {
+            destination,
+            loaded_only: true,
+        } => Some(destination),
+        _ => None,
+    });
+    assert_eq!(
+        destination,
+        Some(TranscriptExportDestination::ReplaceFile(target.clone()))
+    );
+
+    chat.show_transcript_export_conflict(target.clone(), /*loaded_only*/ false);
+    chat.handle_key_event(KeyEvent::from(KeyCode::Down));
+    chat.handle_key_event(KeyEvent::from(KeyCode::Down));
+    chat.handle_key_event(KeyEvent::from(KeyCode::F(/*n*/ 3)));
+    assert!(chat.no_modal_or_popup_active());
+    assert!(
+        std::iter::from_fn(|| rx.try_recv().ok()).all(|event| !matches!(
+            event,
+            AppEvent::ExportTranscript { .. } | AppEvent::OpenTranscriptExportFilePrompt { .. }
+        ))
+    );
+
+    chat.show_transcript_export_conflict(target, /*loaded_only*/ true);
+    let conflict = render_bottom_popup(&chat, /*width*/ 300);
+    chat.handle_key_event(KeyEvent::from(KeyCode::F(/*n*/ 3)));
+    let alternative = std::iter::from_fn(|| rx.try_recv().ok()).find_map(|event| match event {
+        AppEvent::OpenTranscriptExportFilePrompt {
+            alternative_to,
+            loaded_only: true,
+        } => alternative_to,
+        _ => None,
+    });
+    assert_eq!(alternative.as_ref(), Some(&path));
+    chat.show_transcript_checkpoint_prompt(&alternative.unwrap(), /*loaded_only*/ true);
+    let popup = render_bottom_popup(&chat, /*width*/ 300);
+    let prompts = format!("{conflict}\n\n{popup}").replace(
+        &format!("{}{}", parent.display(), std::path::MAIN_SEPARATOR),
+        "exports/",
+    );
+    assert_chatwidget_snapshot!("slash_export_filename_taken", prompts);
     chat.handle_key_event(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
     chat.handle_key_event(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
     let filename = "reviews/日本語 - result.md";
@@ -123,6 +179,7 @@ async fn copy_export_picker_custom_keys_preserve_payloads_and_composer_draft() {
     let exported = std::iter::from_fn(|| rx.try_recv().ok()).find_map(|event| match event {
         AppEvent::ExportTranscript {
             destination: TranscriptExportDestination::File(path),
+            loaded_only: true,
         } => Some(path),
         _ => None,
     });
@@ -137,7 +194,9 @@ async fn owned_copy_opens_transcript_selection() {
     chat.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Owned;
     let markdown = "Latest **response**\n\n```sh\necho hello  \n```";
     chat.transcript.last_agent_markdown = Some(markdown.into());
-    chat.show_copy_picker();
+    chat.dispatch_command(SlashCommand::Status);
+    chat.handle_key_event(KeyCode::Esc.into());
+    chat.dispatch_command(SlashCommand::Copy);
     assert!(
         std::iter::from_fn(|| rx.try_recv().ok())
             .any(|event| matches!(event, AppEvent::SelectTranscriptCopy { .. }))

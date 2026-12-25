@@ -55,7 +55,8 @@ fn external_editors_keep_the_screen_and_return_the_draft() -> Result<()> {
             .or_else(|_| codex_utils_cargo_bin::cargo_bin("lemex"))?;
         let mut terminal = PtyCodex::start_binary(&codex, &repo_root, home, &args, Some(&editor))?;
         terminal.wait_for_startup()?;
-        terminal.wait_for_screen("GPT-5.6-Terra")?;
+        terminal.answer_handoff_queries = true;
+        terminal.wait_for_screen("GPT-5.6 Terra")?;
         terminal.write_input(b"initial draft")?;
         terminal.wait_for_screen("initial draft")?;
         terminal.write_input(b"\x07")?;
@@ -76,8 +77,8 @@ fn external_editors_keep_the_screen_and_return_the_draft() -> Result<()> {
             terminal.wait_for_screen("Save and close external editor to continue.")?;
             ensure!(terminal.screen_contains("initial draft"));
             if fullscreen {
-                ensure!(terminal.screen_contains("RCP AI Lemex"));
-                ensure!(terminal.screen_contains("GPT-5.6-Terra"));
+                ensure!(terminal.screen_contains("Lemex"));
+                ensure!(terminal.screen_contains("GPT-5.6 Terra"));
             }
             ensure!(
                 terminal.parser.screen().mouse_protocol_mode() == vt100::MouseProtocolMode::None

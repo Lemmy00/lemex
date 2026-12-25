@@ -87,7 +87,7 @@ export type ThreadErrorEvent = {
   message: string;
 };
 
-/** Top-level JSONL events emitted by codex exec. */
+/** Events yielded by Thread.runStreamed(). */
 export type ThreadEvent =
   | ThreadStartedEvent
   | TurnStartedEvent

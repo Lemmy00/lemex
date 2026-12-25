@@ -41,6 +41,7 @@ use crate::tools::handlers::multi_agents_common::thread_spawn_source;
 use crate::tools::handlers::multi_agents_v2::SendMessageHandler;
 use crate::tools::registry::ToolExecutor;
 use assert_matches::assert_matches;
+use codex_core_plugins::CompositePluginProvider;
 use codex_extension_api::ExtensionDataInit;
 use codex_extension_api::Instructions;
 use codex_extension_api::LoadInstructionsFuture;
@@ -132,6 +133,21 @@ use toml::Value as TomlValue;
 mod spawn_publication;
 
 impl LocalAgentControl {
+    async fn resume_agent_from_rollout(
+        &self,
+        config: Config,
+        thread_id: ThreadId,
+        source: SessionSource,
+    ) -> CodexResult<ThreadId> {
+        let session_id = self
+            .resolve_agent_session_id(thread_id, /*resumed_meta*/ None)
+            .await?
+            .unwrap_or(self.session_id());
+        self.resume_agent_tree_from_rollout(config, thread_id, source, session_id)
+            .await
+            .map(|thread| thread.session.thread_id())
+    }
+
     /// Create a child fixture through the production spawn entry point.
     pub(crate) async fn spawn_agent_with_metadata(
         &self,
@@ -346,6 +362,69 @@ impl AgentControlHarness {
     }
 }
 
+/// A fresh child inherits both the retained audio reference and its review evidence.
+#[tokio::test]
+async fn fresh_child_retains_the_transcript_with_an_inherited_tool_recording() {
+    let harness = AgentControlHarness::new().await;
+    let (parent_thread_id, parent) = harness.start_thread().await;
+    let turn = parent.session.new_default_turn().await;
+    let file_id = "file_parent_recording";
+    let item = serde_json::from_value(serde_json::json!({
+        "type": "function_call_output",
+        "name": "recording",
+        "output": [{ "type": "input_audio", "file_id": file_id }],
+    }))
+    .expect("tool output");
+    let mut envelope = codex_history::ResponseItemEnvelope::new(item);
+    let metadata = envelope.metadata.get_or_insert_default();
+    metadata.retain_in_children = Some(true);
+    metadata.history_truncation_token_limit = Some(50);
+    metadata.tool_audio_budget_applied = true;
+    metadata.file_audio_transcripts.insert(
+        file_id.to_owned(),
+        Arc::from("Speech from the retained recording."),
+    );
+    parent
+        .session
+        .record_annotated_conversation_items(turn.as_ref(), turn.model_info(), vec![envelope])
+        .await;
+
+    let child = harness
+        .manager
+        .start_thread(StartThreadOptions {
+            session_source: Some(SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+                parent_thread_id,
+                depth: 1,
+                agent_path: None,
+                agent_nickname: None,
+                agent_role: None,
+            })),
+            ..StartThreadOptions::new(harness.config.clone())
+        })
+        .await
+        .expect("start fresh child");
+
+    let history = child.thread.session.clone_history().await;
+    let inherited = history
+        .annotated_items()
+        .iter()
+        .find(|item| item.child_retention() == Some(true))
+        .expect("recorded inherited tool result");
+    assert_eq!(
+        inherited.item.file_audio_ids().next().map(String::as_str),
+        Some(file_id)
+    );
+    let metadata = inherited.metadata.as_ref().expect("inherited metadata");
+    assert!(metadata.tool_audio_budget_applied);
+    assert_eq!(
+        metadata
+            .file_audio_transcripts
+            .get(file_id)
+            .map(AsRef::as_ref),
+        Some("Speech from the retained recording."),
+    );
+}
+
 async fn persisted_originator(thread: &CodexThread) -> String {
     thread.ensure_rollout_materialized().await;
     thread
@@ -469,7 +548,7 @@ async fn persist_thread_for_tree_resume(thread: &Arc<CodexThread>, message: &str
     // unrelated active turn.
     thread
         .session
-        .abort_all_tasks(TurnAbortReason::Interrupted)
+        .abort_turn(TurnAbortReason::Interrupted)
         .await;
     thread
         .inject_response_items(vec![user_message(message)])
@@ -550,6 +629,7 @@ async fn on_event_updates_status_from_task_started() {
     let status = agent_status_from_event(&EventMsg::TurnStarted(TurnStartedEvent {
         turn_attribution: None,
         turn_id: "turn-1".to_string(),
+        client_turn_id: None,
         root_turn_id: None,
         trace_id: None,
         started_at: None,
@@ -575,6 +655,7 @@ async fn on_event_updates_status_from_task_complete() {
         let status = agent_status_from_event(&EventMsg::TurnComplete(TurnCompleteEvent {
             root_turn_id: None,
             turn_id: "turn-1".to_string(),
+            client_turn_id: None,
             started_at: None,
             last_agent_message: Some("done".to_string()),
             error,
@@ -603,6 +684,7 @@ async fn on_event_updates_status_from_turn_aborted() {
     let status = agent_status_from_event(&EventMsg::TurnAborted(TurnAbortedEvent {
         root_turn_id: None,
         turn_id: Some("turn-1".to_string()),
+        client_turn_id: None,
         started_at: None,
         reason: TurnAbortReason::Interrupted,
         error: None,
@@ -621,7 +703,7 @@ async fn on_event_updates_status_from_shutdown_complete() {
 }
 
 #[tokio::test]
-async fn spawn_failure_context_distinguishes_execution_and_residency_capacity() {
+async fn live_subagent_limit_controls_execution_and_residency_capacity() {
     let mut harness = AgentControlHarness::new().await;
     harness
         .config
@@ -640,32 +722,16 @@ async fn spawn_failure_context_distinguishes_execution_and_residency_capacity() 
         .control
         .ensure_execution_capacity(MultiAgentVersion::V2, &source)
         .expect_err("running turn fills execution capacity");
-    drop(running);
-    harness
-        .control
-        .ensure_execution_capacity(MultiAgentVersion::V2, &source)
-        .expect("execution capacity released");
-
     let state = harness.control.runtime.upgrade().unwrap();
     let membership = harness.control.runtime.admit_start().unwrap();
-    let _resident = harness
+    let first = harness
         .control
-        .reserve_v2_residency_slot(
-            &state,
-            &harness.config,
-            &membership,
-            /*protected_thread_id*/ None,
-        )
+        .reserve_v2_residency_slot(&state, &harness.config, &membership, ThreadId::new())
         .await
         .expect("first pending resident fits");
     let residency_error = match harness
         .control
-        .reserve_v2_residency_slot(
-            &state,
-            &harness.config,
-            &membership,
-            /*protected_thread_id*/ None,
-        )
+        .reserve_v2_residency_slot(&state, &harness.config, &membership, ThreadId::new())
         .await
     {
         Ok(_) => panic!("pending resident fills residency capacity"),
@@ -690,6 +756,33 @@ async fn spawn_failure_context_distinguishes_execution_and_residency_capacity() 
             ),
         ],
     );
+
+    first.commit();
+    let runtime = harness.control.runtime.clone();
+    runtime.set_subagent_limit(/*limit*/ 2).unwrap();
+    let pending = harness
+        .control
+        .reserve_v2_residency_slot(&state, &harness.config, &membership, ThreadId::new())
+        .await
+        .expect("a second resident slot is available");
+    assert!(runtime.set_subagent_limit(/*limit*/ 1).is_err());
+    harness
+        .control
+        .ensure_execution_capacity(MultiAgentVersion::V3, &source)
+        .expect("the rejected change leaves room for a second worker");
+    drop(pending);
+    runtime.set_subagent_limit(/*limit*/ 1).unwrap();
+    assert!(
+        harness
+            .control
+            .ensure_execution_capacity(MultiAgentVersion::V2, &source)
+            .is_err()
+    );
+    drop(running);
+    harness
+        .control
+        .ensure_execution_capacity(MultiAgentVersion::V2, &source)
+        .expect("execution capacity released");
 }
 
 #[tokio::test]
@@ -798,7 +891,16 @@ async fn spawn_failure_context_preserves_shutdown_during_child_startup() {
 
 #[tokio::test]
 async fn cancelled_spawn_after_input_admission_discards_child() {
-    let harness = AgentControlHarness::new().await;
+    let mut harness = AgentControlHarness::new().await;
+    harness
+        .config
+        .features
+        .enable(Feature::MultiAgentV2)
+        .unwrap();
+    harness
+        .config
+        .multi_agent_v2
+        .max_concurrent_threads_per_session = 3;
     let state = harness.control.runtime.upgrade().expect("live manager");
     let parent_id = ThreadId::new();
     let mut spawn = harness.control.spawn(SpawnRequest {
@@ -837,6 +939,22 @@ async fn cancelled_spawn_after_input_admission_discards_child() {
         .await
         .expect("input admission completed before the settings barrier");
     {
+        // A delivery can pin the published child before spawn returns.
+        let _pin = harness
+            .control
+            .runtime
+            .pin_v2_residency(&child)
+            .await
+            .expect("pin published child")
+            .expect("V2 worker has a residency pin");
+        let membership = harness.control.runtime.admit_start().unwrap();
+        harness
+            .control
+            .reserve_v2_residency_slot(&state, &harness.config, &membership, ThreadId::new())
+            .await
+            .expect("the first delivery and the spawn reservation count the same worker");
+    }
+    {
         // Only the final status lookup now needs the manager lock. Cancel there,
         // after input admission but before the backend can return its receipt.
         let _threads = state.threads.write().await;
@@ -847,6 +965,14 @@ async fn cancelled_spawn_after_input_admission_discards_child() {
                 .is_pending()
         );
         drop(spawn);
+        // Cleanup is waiting for the registry lock and still owns the slot.
+        assert!(
+            harness
+                .control
+                .runtime
+                .check_subagent_limit(/*limit*/ 0)
+                .is_err()
+        );
     }
     assert!(
         harness.control.get_agent_metadata(child_id).is_none(),
@@ -861,6 +987,11 @@ async fn cancelled_spawn_after_input_admission_discards_child() {
         .wait()
         .await
         .expect("provisional cleanup releases tree membership");
+    harness
+        .control
+        .runtime
+        .check_subagent_limit(/*limit*/ 0)
+        .expect("the cancelled worker no longer occupies a slot");
     assert_eq!(
         harness
             .state_db
@@ -896,7 +1027,7 @@ async fn resume_agent_errors_when_manager_dropped() {
     let control = LocalAgentControl::default();
     let (_home, config) = test_config().await;
     let err = control
-        .resume_agent_from_rollout(config, ThreadId::new(), SessionSource::Exec)
+        .resume_agent(config, ThreadId::new(), SessionSource::Exec)
         .await
         .expect_err("resume_agent should fail without a manager");
     assert_eq!(
@@ -1045,12 +1176,7 @@ async fn send_inter_agent_communication_without_turn_queues_message_without_trig
 
     timeout(Duration::from_secs(5), async {
         loop {
-            if thread
-                .session
-                .input_queue
-                .has_pending_input(&thread.session.active_turn)
-                .await
-            {
+            if thread.session.input_queue.has_pending_mailbox_items() {
                 break;
             }
             sleep(Duration::from_millis(10)).await;
@@ -1127,6 +1253,7 @@ async fn cancelled_v2_send_finishes_reload_registration() {
             message: AgentMessage::Plaintext(message.to_string()),
             mode: MessageDeliveryMode::TriggerTurn,
             source_tool_call_id: None,
+            source_response_id: None,
         },
         start_options: Default::default(),
     };
@@ -1178,10 +1305,13 @@ async fn cancelled_v2_send_finishes_reload_registration() {
     );
     // Evict and reload again with the single child slot. This also catches a leaked
     // pin or pending residency reservation left behind by the cancelled sender.
-    assert_eq!(
-        harness.manager.try_evict_v2_thread(reloaded).await.unwrap(),
-        ThreadEvictionOutcome::Evicted,
-    );
+    assert_eq!(reloaded.agent_status().await, AgentStatus::PendingInit);
+    let membership = control.runtime.admit_start().unwrap();
+    let slot = control
+        .reserve_v2_residency_slot(&state, &harness.config, &membership, ThreadId::new())
+        .await
+        .expect("an idle reloaded worker can give up its slot");
+    drop(slot);
     let receipt = control
         .send(followup_request("follow-up after cancellation"))
         .await
@@ -1383,7 +1513,7 @@ async fn check_v2_agent_reload(route: V2ReloadRoute) {
         V2ReloadRoute::NestedParent => {
             let environment = parent_turn
                 .initial_environments
-                .primary()
+                .resolve_env(/*target*/ None)
                 .expect("parent environment");
             let mut owner_config = environment.config().clone();
             owner_config.allow_login_shell = false;
@@ -1410,8 +1540,15 @@ async fn check_v2_agent_reload(route: V2ReloadRoute) {
             let _ = parent_thread
                 .session
                 .input_queue
-                .drain_mailbox_input_items()
-                .await;
+                .drain_mailbox_input_items();
+            // Unloading the child freed its slot. Reserve it so reloading the
+            // child must evict its parent, exercising the authority handoff.
+            let state = control.runtime.upgrade().unwrap();
+            let membership = control.runtime.admit_start().unwrap();
+            let _pending = control
+                .reserve_v2_residency_slot(&state, &harness.config, &membership, ThreadId::new())
+                .await
+                .unwrap();
             harness
                 .manager
                 .ensure_multi_agent_v2_child_loaded(spawned_agent.thread_id)
@@ -1813,7 +1950,6 @@ async fn cold_resume_with_thread_instructions_preserves_lazy_v2_child_inheritanc
         SendMessageHandler
             .handle(ToolInvocation {
                 session: Arc::clone(session),
-                turn,
                 step_context: issuing_step,
                 cancellation_token: CancellationToken::new(),
                 tracker: Default::default(),
@@ -1980,6 +2116,7 @@ async fn v2_reload_preserves_shared_instructions_after_root_unloads(
                 message: AgentMessage::Plaintext("wake the unloaded target".to_string()),
                 mode: MessageDeliveryMode::QueueOnly,
                 source_tool_call_id: None,
+                source_response_id: None,
             },
             start_options: TurnStartOptions {
                 root_turn_id: sender_turn.turn_metadata_state.root_turn_id(),
@@ -2153,6 +2290,7 @@ async fn v2_spawn_resolves_reported_effort_without_changing_child_selection(
                 message: AgentMessage::Plaintext("child task".to_string()),
                 mode: MessageDeliveryMode::TriggerTurn,
                 source_tool_call_id: None,
+                source_response_id: None,
             },
             source,
             options: SpawnAgentOptions {
@@ -2268,6 +2406,119 @@ async fn pending_environment_failure_reaches_child_and_grandchild() {
     })
     .await
     .expect("both descendants should receive the root failure");
+}
+
+/// A worker inherits its session’s alias store even when its own rollout has a different lifetime.
+#[test_case::test_case(true; "ephemeral root with durable child")]
+#[test_case::test_case(false; "durable root with ephemeral child")]
+#[tokio::test]
+async fn child_shares_model_id_mapping_with_root(ephemeral: bool) -> anyhow::Result<()> {
+    use codex_protocol::protocol::InternalSessionSource;
+
+    let mut harness = AgentControlHarness::new().await;
+    harness.config.ephemeral = ephemeral;
+    let (parent_id, parent) = harness.start_thread().await;
+    let mut config = harness.config.clone();
+    config.ephemeral = !ephemeral;
+    let mut options = StartThreadOptions::new(config);
+    options.session_source = Some(SessionSource::Internal(InternalSessionSource::Guardian));
+    let child = harness
+        .manager
+        .spawn_internal_session(parent_id, options)
+        .await?
+        .thread;
+
+    assert!(Arc::ptr_eq(
+        &child.session.services.model_id_mapping,
+        &parent.session.services.model_id_mapping
+    ));
+    child.shutdown_and_wait().await?;
+    parent.shutdown_and_wait().await?;
+    Ok(())
+}
+
+/// A hosted resume keeps its aliases when only a sibling still holds the session mapping.
+#[tokio::test]
+async fn hosted_child_reuses_live_ephemeral_mapping_on_resume() -> anyhow::Result<()> {
+    use crate::agent::host::InheritedSessionId;
+    use codex_environment_id::EnvironmentIdPair;
+    use codex_environment_id::RegisteredEnvironmentId;
+
+    let mut harness = AgentControlHarness::new().await;
+    let child_config = harness.config.clone();
+    harness.config.ephemeral = true;
+    let (root_id, root) = harness.start_thread().await;
+    let mut sibling_options = StartThreadOptions::new(harness.config.clone());
+    sibling_options.session_source = Some(SessionSource::Custom("host".into()));
+    sibling_options
+        .thread_extension_init
+        .insert(InheritedSessionId(root.session.session_id()));
+    let sibling = harness.manager.start_thread(sibling_options).await?;
+    let mut options = StartThreadOptions::new(child_config.clone());
+    options.session_source = Some(SessionSource::Custom("host".into()));
+    options
+        .thread_extension_init
+        .insert(InheritedSessionId(root.session.session_id()));
+    let child = harness.manager.start_thread(options).await?;
+    let ci = RegisteredEnvironmentId::new("ci");
+    assert!(Arc::ptr_eq(
+        &root.session.services.model_id_mapping,
+        &child.thread.session.services.model_id_mapping
+    ));
+    let assigned = child
+        .thread
+        .session
+        .services
+        .model_id_mapping
+        .get_or_assign::<EnvironmentIdPair>(ci.clone())
+        .await?;
+    child.thread.ensure_rollout_materialized().await;
+    child.thread.flush_rollout().await?;
+    let thread_id = child.thread_id;
+    let rollout_path = child.thread.rollout_path();
+    child.thread.shutdown_and_wait().await?;
+    harness.manager.remove_thread(&thread_id).await;
+    drop(child);
+    root.shutdown_and_wait().await?;
+    harness.manager.remove_thread(&root_id).await;
+    drop(root);
+
+    // Hosted resumes recover the session ID from the rollout. The host cannot supply it again.
+    let history = harness
+        .manager
+        .thread_store()
+        .load_latest_model_context(codex_thread_store::LoadThreadHistoryParams {
+            thread_id,
+            include_archived: false,
+        })
+        .await?;
+    let resumed = harness
+        .manager
+        .resume_thread_with_history(
+            child_config,
+            InitialHistory::Resumed(ResumedHistory {
+                history_revision: history.revision,
+                conversation_id: thread_id,
+                history: Arc::new(history.items),
+                rollout_path,
+            }),
+            harness.manager.auth_manager(),
+            /*parent_trace*/ None,
+            ClientMcpExtensions::default(),
+        )
+        .await?;
+    let resumed_ids = &resumed.thread.session.services.model_id_mapping;
+    assert_eq!(
+        resumed_ids.get_or_assign::<EnvironmentIdPair>(ci).await?,
+        assigned
+    );
+    assert!(Arc::ptr_eq(
+        &sibling.thread.session.services.model_id_mapping,
+        resumed_ids
+    ));
+    resumed.thread.shutdown_and_wait().await?;
+    sibling.thread.shutdown_and_wait().await?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -2442,6 +2693,7 @@ async fn spawn_agent_fork_from_paginated_parent_uses_model_context_prefix(
                 ThreadSettingsAppliedEvent {
                     thread_id: Some(parent_thread_id),
                     thread_settings: ThreadSettingsSnapshot {
+                        spawn_environment_ids: None,
                         spawn_service_tier_override: None,
                         disabled_plugin_ids: Vec::new(),
                         guardian_retention: None,
@@ -2607,6 +2859,7 @@ async fn spawn_agent_without_fork_from_paginated_parent_stays_fresh_and_paginate
             name: "echo".to_string(),
             description: "Return the supplied message.".to_string(),
             input_schema: serde_json::json!({"type": "object", "properties": {"message": {"type": "string"}}}),
+            output_schema: None,
             defer_loading: false,
         },
     )];
@@ -2702,12 +2955,14 @@ async fn spawn_agent_fork_sanitizes_inherited_compaction_metadata() {
     let parent_resume_metadata = codex_history::CompactionResumeMetadata {
         next_item_ordinal: None,
         rejected_audio_file_ids: Default::default(),
+        spawn_environment_grant: None,
         dynamic_tools: None,
         observation_clock_floor_ms: None,
         multi_agent_version: Some(MultiAgentVersion::V2),
         last_started_turn_id: Some("parent-turn".to_string()),
         turn_attribution: Some(codex_history::TurnAttribution {
             turn_id: "parent-turn".to_string(),
+            client_turn_id: None,
             turn_trigger: Some("automation".to_string()),
             parent_turn_id: Some("initiating-turn".to_string()),
             initiating_agent_path: Some(codex_protocol::AgentPath::root()),
@@ -2730,6 +2985,7 @@ async fn spawn_agent_fork_sanitizes_inherited_compaction_metadata() {
         session_id: parent_thread.session.session_id(),
         root_turn_id: "parent-turn".to_string(),
         response_id: "parent-response".to_string(),
+        model: None,
         usage: parent_usage.clone(),
         turn_token_usage: parent_usage.clone(),
         thread_token_usage: parent_usage,
@@ -2791,6 +3047,7 @@ async fn spawn_agent_fork_sanitizes_inherited_compaction_metadata() {
         .session
         .record_observed_response_completed(
             turn_context.as_ref(),
+            Some(&turn_context.initial_settings),
             "child-response",
             Some(&child_usage),
             /*usage_metadata*/ None,
@@ -2854,6 +3111,7 @@ async fn spawn_agent_fork_sanitizes_inherited_compaction_metadata() {
             session_id: child_thread.session.session_id(),
             root_turn_id: turn_context.sub_id.clone(),
             response_id: "child-response".to_string(),
+            model: Some(turn_context.model_info().slug.clone()),
             usage: child_usage.clone(),
             turn_token_usage: child_usage.clone(),
             thread_token_usage: child_usage,
@@ -3294,8 +3552,18 @@ async fn spawn_agent_fork_strips_parent_usage_hints_from_compacted_history() {
     parent_config.developer_instructions = Some("Parent developer instructions.".to_string());
     parent_config.multi_agent_v2.root_agent_usage_hint_text =
         Some("Parent root guidance.".to_string());
-    parent_config.multi_agent_v2.subagent_usage_hint_text =
-        Some("Parent subagent guidance.".to_string());
+    let _ = parent_config.features.enable(Feature::ConfigTools);
+    parent_config.multi_agent_v2.disable_native_tools = true;
+    // Older forks could store a worker role without markers and with the lead's
+    // settings invitation. Recreate that original body without role markers.
+    let legacy_worker_role = MultiAgentRoleInstructions::concurrency_only(
+        parent_config
+            .multi_agent_v2
+            .max_concurrent_threads_per_session,
+        /*config_tools_enabled*/ true,
+    )
+    .body()
+    .expect_text();
     let mut child_config = harness.config.clone();
     child_config.multi_agent_v2.preserve_fork_prefix = false;
     let _ = child_config.features.enable(Feature::MultiAgentV2);
@@ -3316,9 +3584,12 @@ async fn spawn_agent_fork_strips_parent_usage_hints_from_compacted_history() {
     let turn_context = parent_thread.session.new_default_turn().await;
     let parent_spawn_call_id = "spawn-call-compacted-usage-hints".to_string();
     let catalog_role = |base: &str| MultiAgentRoleInstructions::Composed {
+        version: codex_protocol::protocol::MultiAgentVersion::V2,
+        tools_in_code_mode: false,
         base: base.to_string(),
         omit_update_plan_instructions: false,
         max_concurrency: 2,
+        config_tools_enabled: false,
         wait_agent_enabled: false,
         expose_model_overrides: false,
     };
@@ -3385,6 +3656,9 @@ async fn spawn_agent_fork_strips_parent_usage_hints_from_compacted_history() {
                 ContentItem::InputText {
                     text: "<multi_agent_mode>Proactive multi-agent delegation is active.</multi_agent_mode>"
                         .to_string(),
+                },
+                ContentItem::InputText {
+                    text: legacy_worker_role.clone(),
                 },
                 ContentItem::InputText {
                     text: "Preserved compacted developer context.".to_string(),
@@ -3519,7 +3793,7 @@ async fn spawn_agent_fork_strips_parent_usage_hints_from_compacted_history() {
         !history_contains_text(history.raw_items(), "parent-private-release"),
         "a subagent must not inherit parent-local approval messages",
     );
-    let mut inherited_context = codex_history::RetainedContext::default();
+    let mut inherited_context = history.retained_context().empty_with_same_limits();
     inherited_context.reserve_order();
     assert_eq!(history.retained_context(), &inherited_context);
     assert!(
@@ -3539,6 +3813,10 @@ async fn spawn_agent_fork_strips_parent_usage_hints_from_compacted_history() {
             .raw_items()
             .any(|item| matches!(item, ResponseItem::AgentMessage { .. })),
         "forked child history should not inherit compacted parent agent messages"
+    );
+    assert!(
+        !history_contains_text(history.raw_items(), &legacy_worker_role),
+        "a fork retained its parent's unmarked worker role"
     );
     assert!(
         !history_contains_text(history.raw_items(), "Previous parent root guidance."),
@@ -3796,6 +4074,7 @@ async fn spawn_agent_full_fork_legacy_compaction_rebuilds_child_instructions_onc
                 )),
             ),
             crate::CodexAppsToolsCache::default(),
+            Arc::new(CompositePluginProvider::local_and_remote()),
             SessionSource::Exec,
             Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
             empty_extension_registry(),
@@ -3864,6 +4143,7 @@ async fn spawn_agent_full_fork_legacy_compaction_rebuilds_child_instructions_onc
                 resume_metadata: Some(codex_history::CompactionResumeMetadata {
                     next_item_ordinal: None,
                     rejected_audio_file_ids: Default::default(),
+                    spawn_environment_grant: None,
                     dynamic_tools: None,
                     observation_clock_floor_ms: None,
                     multi_agent_version: Some(MultiAgentVersion::V2),
@@ -4004,6 +4284,7 @@ async fn spawn_agent_full_fork_legacy_compaction_rebuilds_child_instructions_onc
             Some(codex_history::CompactionResumeMetadata {
                 next_item_ordinal: None,
                 rejected_audio_file_ids: Default::default(),
+                spawn_environment_grant: None,
                 dynamic_tools: None,
                 observation_clock_floor_ms: None,
                 multi_agent_version: Some(MultiAgentVersion::V2),
@@ -4219,10 +4500,24 @@ async fn spawn_agent_releases_slot_after_shutdown() {
         )
         .await
         .expect("spawn_agent should succeed after shutdown");
+
+    // Close the writer before the runtime reports shutdown.
+    manager
+        .get_thread(second_agent_id)
+        .await
+        .expect("agent thread should be loaded")
+        .session
+        .live_thread()
+        .expect("agent should have a rollout writer")
+        .shutdown()
+        .await
+        .expect("close agent rollout writer");
     let _ = control
         .shutdown_live_agent(second_agent_id)
         .await
-        .expect("shutdown agent");
+        .expect("finish agent cleanup after shutdown");
+    let registry = &control.runtime.registry;
+    assert!(registry.reserve_spawn_slot(Some(max_threads)).is_ok());
 }
 
 #[tokio::test]
@@ -4456,6 +4751,7 @@ async fn multi_agent_v2_completion_ignores_dead_direct_parent() {
             EventMsg::TurnComplete(TurnCompleteEvent {
                 root_turn_id: None,
                 turn_id: tester_turn.sub_id.clone(),
+                client_turn_id: None,
                 started_at: None,
                 last_agent_message: Some("done".to_string()),
                 error: None,
@@ -4505,12 +4801,10 @@ fn terminal_result_writes_require_confirmation_after_the_parent_claims_mail() {
     let count = Arc::new(std::sync::atomic::AtomicUsize::default());
     let publish = || {
         MessageDelivery::publish(
-            ThreadId::new(),
-            /*source_tool_call_id*/ None,
+            &AgentCommunicationContext::new(AgentCommunicationKind::Result, ThreadId::new()),
             &[],
             Some(&count),
         )
-        .unwrap()
     };
     let parent = ThreadId::new();
     drop(publish().consumed(parent));
@@ -4560,6 +4854,7 @@ async fn multi_agent_v2_completion_queues_message_for_direct_parent() {
             EventMsg::TurnComplete(TurnCompleteEvent {
                 root_turn_id: None,
                 turn_id: tester_turn.sub_id.clone(),
+                client_turn_id: None,
                 started_at: None,
                 last_agent_message: Some("done".to_string()),
                 error: None,
@@ -4860,6 +5155,7 @@ async fn resume_thread_subagent_restores_stored_metadata() {
             Arc::new(ModelCatalogSettings::disk(config.codex_home.to_path_buf())),
         ),
         crate::CodexAppsToolsCache::default(),
+        Arc::new(CompositePluginProvider::local_and_remote()),
         SessionSource::Exec,
         Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
         empty_extension_registry(),
@@ -5411,7 +5707,7 @@ async fn list_agent_subtree_thread_ids_finds_live_descendants_of_unloaded_root()
 }
 
 #[tokio::test]
-async fn shutdown_agent_tree_closes_live_descendants() {
+async fn shutdown_owned_descendants_releases_unloaded_slots() -> anyhow::Result<()> {
     let harness = AgentControlHarness::new().await;
     let (parent_thread_id, _parent_thread) = harness.start_thread().await;
 
@@ -5463,11 +5759,16 @@ async fn shutdown_agent_tree_closes_live_descendants() {
     wait_for_live_thread_spawn_children(&harness.control, child_thread_id, &[grandchild_thread_id])
         .await;
 
-    let _ = harness
-        .control
-        .shutdown_agent_tree(parent_thread_id)
-        .await
-        .expect("tree shutdown should succeed");
+    let control = &harness.control;
+    let descendants = control
+        .runtime
+        .live_thread_spawn_descendants(parent_thread_id)
+        .await?;
+    grandchild_thread.shutdown_and_wait().await?;
+    harness.manager.remove_thread(&grandchild_thread_id).await;
+
+    control.shutdown_live_agent(parent_thread_id).await?;
+    control.shutdown_descendants(descendants).await?;
 
     assert_eq!(
         harness.control.get_status(parent_thread_id).await,
@@ -5477,10 +5778,8 @@ async fn shutdown_agent_tree_closes_live_descendants() {
         harness.control.get_status(child_thread_id).await,
         AgentStatus::NotFound
     );
-    assert_eq!(
-        harness.control.get_status(grandchild_thread_id).await,
-        AgentStatus::NotFound
-    );
+    let registry = &control.runtime.registry;
+    assert!(registry.reserve_spawn_slot(/*max_threads*/ Some(1)).is_ok());
 
     let shutdown_ids = harness
         .manager
@@ -5488,11 +5787,12 @@ async fn shutdown_agent_tree_closes_live_descendants() {
         .into_iter()
         .filter_map(|(thread_id, op)| matches!(op, Op::Shutdown).then_some(thread_id))
         .collect::<Vec<_>>();
-    let mut expected_shutdown_ids = vec![parent_thread_id, child_thread_id, grandchild_thread_id];
+    let mut expected_shutdown_ids = vec![parent_thread_id, child_thread_id];
     expected_shutdown_ids.sort_by_key(std::string::ToString::to_string);
     let mut shutdown_ids = shutdown_ids;
     shutdown_ids.sort_by_key(std::string::ToString::to_string);
     assert_eq!(shutdown_ids, expected_shutdown_ids);
+    Ok(())
 }
 
 #[tokio::test]
@@ -5588,9 +5888,10 @@ async fn shutdown_agent_tree_closes_descendants_when_started_at_child() {
 
 #[tokio::test]
 async fn resume_agent_from_rollout_does_not_reopen_closed_descendants() {
-    let harness = AgentControlHarness::new().await;
+    let mut harness = AgentControlHarness::new().await;
     let (parent_thread_id, parent_thread) = harness.start_thread().await;
 
+    harness.control = harness.control.runtime.control(parent_thread_id.into());
     let child_thread_id = harness
         .control
         .spawn_agent(
@@ -5780,9 +6081,10 @@ async fn resume_closed_child_reopens_open_descendants() {
 
 #[tokio::test]
 async fn resume_agent_from_rollout_reopens_open_descendants_after_manager_shutdown() {
-    let harness = AgentControlHarness::new().await;
+    let mut harness = AgentControlHarness::new().await;
     let (parent_thread_id, parent_thread) = harness.start_thread().await;
 
+    harness.control = harness.control.runtime.control(parent_thread_id.into());
     let child_thread_id = harness
         .control
         .spawn_agent(
@@ -5832,6 +6134,20 @@ async fn resume_agent_from_rollout_reopens_open_descendants_after_manager_shutdo
     wait_for_live_thread_spawn_children(&harness.control, child_thread_id, &[grandchild_thread_id])
         .await;
 
+    let (foreign_thread_id, foreign_thread) = harness.start_thread().await;
+    persist_thread_for_tree_resume(&foreign_thread, "foreign thread persisted").await;
+    harness
+        .state_db
+        .as_ref()
+        .expect("agent graph store")
+        .upsert_thread_spawn_edge(
+            child_thread_id,
+            foreign_thread_id,
+            codex_state::DirectionalThreadSpawnEdgeStatus::Open,
+        )
+        .await
+        .expect("persist cross-session edge");
+
     let report = harness
         .manager
         .shutdown_all_threads_bounded(Duration::from_secs(5))
@@ -5862,6 +6178,22 @@ async fn resume_agent_from_rollout_reopens_open_descendants_after_manager_shutdo
         AgentStatus::NotFound
     );
 
+    assert_thread_not_loaded(&harness.manager, foreign_thread_id).await;
+    let error = harness
+        .control
+        .resume_agent(
+            harness.config.clone(),
+            foreign_thread_id,
+            child_thread.session_source().clone(),
+        )
+        .await
+        .expect_err("cold resume must check the rollout's owner");
+    assert!(matches!(
+        error.details(),
+        CodexErrorDetails::ThreadNotFound(id) if *id == foreign_thread_id
+    ));
+    assert_thread_not_loaded(&harness.manager, foreign_thread_id).await;
+
     let _ = harness
         .control
         .shutdown_agent_tree(parent_thread_id)
@@ -5871,9 +6203,10 @@ async fn resume_agent_from_rollout_reopens_open_descendants_after_manager_shutdo
 
 #[tokio::test]
 async fn resume_agent_from_rollout_uses_edge_data_when_descendant_metadata_source_is_stale() {
-    let harness = AgentControlHarness::new().await;
+    let mut harness = AgentControlHarness::new().await;
     let (parent_thread_id, parent_thread) = harness.start_thread().await;
 
+    harness.control = harness.control.runtime.control(parent_thread_id.into());
     let child_thread_id = harness
         .control
         .spawn_agent(
@@ -6002,9 +6335,10 @@ async fn resume_agent_from_rollout_uses_edge_data_when_descendant_metadata_sourc
 
 #[tokio::test]
 async fn resume_agent_from_rollout_skips_descendants_when_parent_resume_fails() {
-    let harness = AgentControlHarness::new().await;
+    let mut harness = AgentControlHarness::new().await;
     let (parent_thread_id, parent_thread) = harness.start_thread().await;
 
+    harness.control = harness.control.runtime.control(parent_thread_id.into());
     let child_thread_id = harness
         .control
         .spawn_agent(

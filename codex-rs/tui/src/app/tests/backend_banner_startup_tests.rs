@@ -39,6 +39,7 @@ async fn backend_banner_fallback_applies_before_initial_and_queued_startup_promp
             request_id: 1,
             origin: RateLimitRefreshOrigin::StartupPrefetch,
             hard_stop_generation: generation,
+            source: RateLimitSource::Account,
             result: Ok(fallback_response()),
         },
     )
@@ -54,7 +55,7 @@ async fn backend_banner_fallback_applies_before_initial_and_queued_startup_promp
     while events.try_recv().is_ok() {}
     app.handle_startup_thread_started(&mut server, Ok(started))
         .await?;
-    assert_eq!(app.active_thread_id, Some(thread_id));
+    assert_eq!(app.active_thread_id(), Some(thread_id));
     let submissions = std::iter::from_fn(|| events.try_recv().ok())
         .filter_map(|event| {
             if let AppEvent::CodexOp(AppCommand::UserTurn { model, items, .. }) = event {

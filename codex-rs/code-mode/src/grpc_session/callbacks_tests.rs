@@ -75,6 +75,8 @@ fn session(client: GrpcClient) -> Arc<SessionInner> {
     let client = Arc::new(client);
     Arc::new(SessionInner {
         catalog: None,
+        supports_tool_catalog_signature: true,
+        supports_namespace_instructions: true,
         id: "session".to_string(),
         output_truncation: CodeModeOutputTruncation::Client,
         route: None,

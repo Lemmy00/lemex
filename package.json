@@ -28,7 +28,7 @@
     "flatted": "3.4.2",
     "glob@>=9 <14.0.2": "14.0.2",
     "handlebars": "4.7.10",
-    "hono": "4.13.16",
+    "hono": "4.13.26",
     "ip-address@^10": "10.7.4",
     "js-yaml@^3": "3.15.2",
     "js-yaml@^4": "4.3.2",
@@ -45,10 +45,11 @@
     "proxy-addr": "2.0.8",
     "qs@^6": "6.16.1",
     "rollup": "4.59.0",
-    "semver": "^7.7.1",
+    "semver": "7.8.6",
     "source-map-js": "1.2.2",
     "undici@^7": "7.30.1",
-    "zod": "4.6.7"
+    "zod": "4.6.7",
+    "cross-spawn": "7.1.1"
   },
   "overrides": {
     "punycode": "^2.3.1"

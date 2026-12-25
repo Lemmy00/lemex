@@ -15,10 +15,14 @@ export type {
 export type {
   ThreadItem,
   AgentMessageItem,
+  MessagePhase,
   ReasoningItem,
   CommandExecutionItem,
   FileChangeItem,
   McpToolCallItem,
+  ToolCallItem,
+  CollabToolCallItem,
+  FunctionCallOutputItem,
   WebSearchItem,
   TodoListItem,
   ErrorItem,
@@ -27,6 +31,7 @@ export type {
 export { Thread } from "./thread";
 export type { RunResult, RunStreamedResult, Input, UserInput } from "./thread";
 
+export type { FunctionTool } from "./functionTools";
 export { Codex as Lemex, Codex } from "./codex";
 
 export type { CodexOptions as LemexOptions, CodexOptions } from "./codexOptions";

@@ -27,6 +27,68 @@ impl Drop for EnvVarGuard {
 }
 
 #[test]
+fn orca_graphics_require_a_direct_terminal_and_advertised_protocol() {
+    let mut info = terminal_info_for_test(
+        TerminalName::Orca,
+        /*multiplexer*/ None,
+        Some("Orca"),
+        /*term*/ None,
+    );
+    for (protocol, term, sty_present, expected) in [
+        (Some("kitty"), Some("xterm-256color"), false, true),
+        (None, Some("xterm-256color"), false, false),
+        (Some("kitty"), Some("screen-256color"), false, false),
+        (Some("kitty"), Some("tmux-256color"), false, false),
+        (Some("kitty"), Some("dumb"), false, false),
+        (Some("kitty"), Some("xterm-256color"), true, false),
+    ] {
+        assert_eq!(
+            supports_orca_kitty_graphics(&info, protocol, term, sty_present),
+            expected
+        );
+    }
+    info.multiplexer = Some(Multiplexer::Tmux { version: None });
+    assert!(!supports_orca_kitty_graphics(
+        &info,
+        Some("kitty"),
+        Some("xterm-256color"),
+        /*sty_present*/ false
+    ));
+}
+
+pub(in crate::terminal_capabilities) fn terminal_info_for_test(
+    name: TerminalName,
+    multiplexer: Option<Multiplexer>,
+    term_program: Option<&str>,
+    term: Option<&str>,
+) -> TerminalInfo {
+    terminal_info_with_version_for_test(
+        name,
+        multiplexer,
+        term_program,
+        /*version*/ None,
+        term,
+    )
+}
+
+fn terminal_info_with_version_for_test(
+    name: TerminalName,
+    multiplexer: Option<Multiplexer>,
+    term_program: Option<&str>,
+    version: Option<&str>,
+    term: Option<&str>,
+) -> TerminalInfo {
+    TerminalInfo {
+        backend: None,
+        name,
+        term_program: term_program.map(str::to_string),
+        version: version.map(str::to_string),
+        term: term.map(str::to_string),
+        multiplexer,
+    }
+}
+
+#[test]
 fn pet_image_support_prefers_multiplexer_safety() {
     assert_eq!(
         image_support_for_terminal(&terminal_info_for_test(
@@ -159,36 +221,6 @@ fn pet_image_support_detects_kitty_graphics_terminals() {
 }
 
 #[test]
-fn orca_graphics_require_a_direct_terminal_and_advertised_protocol() {
-    let mut info = terminal_info_for_test(
-        TerminalName::Orca,
-        /*multiplexer*/ None,
-        Some("Orca"),
-        /*term*/ None,
-    );
-    for (protocol, term, sty_present, expected) in [
-        (Some("kitty"), Some("xterm-256color"), false, true),
-        (None, Some("xterm-256color"), false, false),
-        (Some("kitty"), Some("screen-256color"), false, false),
-        (Some("kitty"), Some("tmux-256color"), false, false),
-        (Some("kitty"), Some("dumb"), false, false),
-        (Some("kitty"), Some("xterm-256color"), true, false),
-    ] {
-        assert_eq!(
-            supports_orca_kitty_graphics(&info, protocol, term, sty_present),
-            expected
-        );
-    }
-    info.multiplexer = Some(Multiplexer::Tmux { version: None });
-    assert!(!supports_orca_kitty_graphics(
-        &info,
-        Some("kitty"),
-        Some("xterm-256color"),
-        /*sty_present*/ false
-    ));
-}
-
-#[test]
 fn pet_image_support_detects_sixel_terminals() {
     for info in [
         terminal_info_for_test(
@@ -224,7 +256,7 @@ fn pet_image_support_detects_sixel_terminals() {
 }
 
 #[test]
-#[serial]
+#[serial_test::serial]
 fn wezterm_env_uses_kitty_graphics_for_ambient_pets() {
     let _tmux = EnvVarGuard::new("TMUX", /*value*/ None);
     let _tmux_pane = EnvVarGuard::new("TMUX_PANE", /*value*/ None);
@@ -267,38 +299,6 @@ fn pet_image_support_rejects_unknown_terminals() {
         )),
         ImageSupport::Unsupported(ImageUnsupportedReason::Terminal)
     );
-}
-
-fn terminal_info_for_test(
-    name: TerminalName,
-    multiplexer: Option<Multiplexer>,
-    term_program: Option<&str>,
-    term: Option<&str>,
-) -> TerminalInfo {
-    terminal_info_with_version_for_test(
-        name,
-        multiplexer,
-        term_program,
-        /*version*/ None,
-        term,
-    )
-}
-
-fn terminal_info_with_version_for_test(
-    name: TerminalName,
-    multiplexer: Option<Multiplexer>,
-    term_program: Option<&str>,
-    version: Option<&str>,
-    term: Option<&str>,
-) -> TerminalInfo {
-    TerminalInfo {
-        backend: None,
-        name,
-        term_program: term_program.map(str::to_string),
-        version: version.map(str::to_string),
-        term: term.map(str::to_string),
-        multiplexer,
-    }
 }
 
 #[test]

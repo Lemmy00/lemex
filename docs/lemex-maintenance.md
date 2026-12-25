@@ -26,6 +26,12 @@ for upstream product branding on every sync; use Lemex. Keep model IDs, existing
 history/config compatibility readers and required third-party attribution intact.
 Remove confirmed unused product integrations and dependencies as part of the sync.
 
+The main CI builds the CLI and code-mode host, exercises saved-chat restart and
+continuation with the local provider fixture, and checks interactive terminal startup.
+Keep these behavior checks when changing event dispatch or removing integrations.
+Review shared match statements and loops one branch at a time so coding, input,
+provider selection and history handlers remain reachable.
+
 ## Local Rust cache cleanup
 
 Use temporary, task-owned Cargo build and download directories for sync validation

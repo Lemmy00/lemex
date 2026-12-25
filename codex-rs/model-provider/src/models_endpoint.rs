@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt;
 use std::future::Future;
@@ -27,11 +28,13 @@ use codex_login::default_client::create_client_for_route_async;
 use codex_model_provider_info::CHATGPT_CODEX_BASE_URL;
 use codex_model_provider_info::GatewayOAuthConfig;
 use codex_model_provider_info::ModelProviderInfo;
+use codex_models_manager::CatalogLookupPurpose;
 use codex_models_manager::ModelCatalogOriginator;
 use codex_models_manager::manager::ModelsEndpointClient;
 use codex_models_manager::manager::ModelsEndpointFuture;
 use codex_models_manager::manager::ModelsEndpointResponse;
 use codex_otel::TelemetryAuthMode;
+use codex_protocol::auth::AuthMode;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CoreResult;
 use codex_protocol::openai_models::ModelsResponse;
@@ -54,6 +57,38 @@ const MAX_MODEL_CATALOG_BYTES: usize = 1024 * 1024;
 // RCP deployment metadata includes many pricing and capability fields per model.
 const MAX_RCP_METADATA_BYTES: usize = 4 * 1024 * 1024;
 const FEDRAMP_CODEX_BASE_URL: &str = "https://gov.chatgpt.com/backend-api/codex";
+
+fn catalog_dispatch_target(request_url: &str) -> &'static str {
+    CatalogLookupPurpose::dispatch_target(|expected| {
+        let (Ok(expected), Ok(request)) = (url::Url::parse(expected), url::Url::parse(request_url))
+        else {
+            return false;
+        };
+        if expected[..url::Position::AfterPath] != request[..url::Position::AfterPath] {
+            return false;
+        }
+        if expected.query().is_none() {
+            return true;
+        }
+        let mut values_by_key = HashMap::<_, (Vec<_>, Vec<_>)>::new();
+        for (key, value) in expected.query_pairs() {
+            let (configured, _) = values_by_key.entry(key).or_default();
+            configured.push(value);
+        }
+        for (key, value) in request.query_pairs() {
+            if let Some((_, sent)) = values_by_key.get_mut(&key) {
+                sent.push(value);
+            }
+        }
+        values_by_key
+            .values()
+            .all(|(configured, sent)| match configured.as_slice() {
+                // The builder can append the same provider parameter or client_version again.
+                [value] => !sent.is_empty() && sent.iter().all(|sent_value| sent_value == value),
+                _ => sent == configured,
+            })
+    })
+}
 
 // Only probe routes owned by the configured gateway. An explicit URL on another
 // origin keeps its existing auth rules; automatic discovery must not widen token delivery.
@@ -138,6 +173,15 @@ impl OpenAiModelsEndpoint {
                 None
             }
         }
+    }
+
+    fn is_default_openai_route(&self) -> bool {
+        let info = &self.provider_info;
+        info.is_openai()
+            && info.base_url.as_deref().is_none_or(|base_url| {
+                url::Url::parse(base_url)
+                    .is_ok_and(|url| url.as_str().trim_end_matches('/') == CHATGPT_CODEX_BASE_URL)
+            })
     }
 
     async fn uses_codex_backend(&self) -> bool {
@@ -240,8 +284,8 @@ impl OpenAiModelsEndpoint {
         } else {
             None
         };
-        let provider_catalog = is_provider_catalog(&self.provider_info);
         let request_telemetry: Arc<dyn RequestTelemetry> = Arc::new(ModelsRequestTelemetry {
+            target: catalog_dispatch_target(&request_url),
             include_response_debug: false,
             auth_mode: auth_mode.map(|mode| TelemetryAuthMode::from(mode).to_string()),
             auth_header_attached: auth_telemetry.attached,
@@ -350,6 +394,39 @@ impl ModelsEndpointClient for OpenAiModelsEndpoint {
         }))
     }
 
+    fn bundled_model_auth(&self) -> Option<AuthMode> {
+        if !self.is_default_openai_route() {
+            return None;
+        }
+        if self.has_provider_api_key() {
+            return Some(AuthMode::ApiKey);
+        }
+        if !crate::provider_uses_first_party_auth_path(&self.provider_info) {
+            return None;
+        }
+        self.auth_manager.as_deref()?.get_api_auth_mode()
+    }
+
+    fn supports_tool_search_fallback(&self) -> bool {
+        let info = &self.provider_info;
+        if !crate::provider_uses_first_party_auth_path(info)
+            || !self
+                .auth_manager
+                .as_deref()
+                .is_some_and(AuthManager::current_auth_uses_codex_backend)
+        {
+            return false;
+        }
+        if info
+            .capabilities
+            .is_some_and(|caps| caps.tool_search_fallback)
+        {
+            return true;
+        }
+
+        self.is_default_openai_route()
+    }
+
     fn supports_api_key_models(&self) -> bool {
         self.provider_info.base_url.is_some()
             || self.provider_info.model_catalog_url.is_some()
@@ -364,9 +441,9 @@ impl ModelsEndpointClient for OpenAiModelsEndpoint {
         supports_gateway_catalog(&self.provider_info)
     }
 
-    fn uses_api_key_auth(&self, login: Option<codex_protocol::auth::AuthMode>) -> bool {
+    fn uses_api_key_auth(&self, login: Option<AuthMode>) -> bool {
         self.has_provider_api_key()
-            || (login == Some(codex_protocol::auth::AuthMode::ApiKey)
+            || (login == Some(AuthMode::ApiKey)
                 && (!self.supports_gateway_catalog() || self.provider_info.requires_openai_auth))
     }
 
@@ -481,6 +558,7 @@ impl ModelsTransportBuilder for RouteAwareModelsTransportBuilder {
 
 #[derive(Clone)]
 struct ModelsRequestTelemetry {
+    target: &'static str,
     include_response_debug: bool,
     auth_mode: Option<String>,
     auth_header_attached: bool,
@@ -490,6 +568,19 @@ struct ModelsRequestTelemetry {
 }
 
 impl RequestTelemetry for ModelsRequestTelemetry {
+    fn on_dispatch(&self) {
+        if let Some(metrics) = codex_otel::global() {
+            let _ = metrics.counter(
+                "codex.remote_models.http_get_attempt",
+                /*inc*/ 1,
+                &[
+                    ("purpose", CatalogLookupPurpose::current().as_str()),
+                    ("catalog_target", self.target),
+                ],
+            );
+        }
+    }
+
     fn on_request(
         &self,
         attempt: u64,

@@ -22,7 +22,8 @@ async fn resumed_initial_messages_render_history() {
     let mut configured = crate::session_state::ThreadSessionState {
         read_only_history: false,
         thread_settings_confirmed: true,
-        primary_environment_cwd: None,
+        confirmed_permissions: None,
+        default_environment_cwd: None,
         daybreak_enabled: true,
         windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
         thread_id,
@@ -51,6 +52,7 @@ async fn resumed_initial_messages_render_history() {
     let mut model = crate::test_support::TEST_MODEL_PRESETS[0].clone();
     model.available_access_programs = Some(codex_protocol::openai_models::ModelAccessPrograms {
         daybreak_availability: Default::default(),
+        has_unknown_cyber_programs: false,
         cyber: vec![codex_protocol::turn_input::CyberAccessProgram::Standard],
     });
     set_test_model_catalog(&mut chat, vec![model]);
@@ -188,7 +190,8 @@ async fn restored_conversation_ultra_remains_selected_after_switching_to_plan() 
     chat.handle_thread_session(crate::session_state::ThreadSessionState {
         read_only_history: false,
         thread_settings_confirmed: true,
-        primary_environment_cwd: None,
+        confirmed_permissions: None,
+        default_environment_cwd: None,
         daybreak_enabled: false,
         windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
         thread_id: ThreadId::new(),
@@ -339,6 +342,8 @@ async fn replayed_delegated_tool_output_is_attributed_without_seeding_composer_h
     let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
 
     let item = AppServerThreadItemPayload::FunctionCallOutput {
+        kind: None,
+        is_steer: false,
         id: "delegation-1".to_string(),
         name: "send_message_to_thread".to_string(),
         namespace: Some("codex_tui".to_string()),
@@ -412,6 +417,112 @@ async fn replayed_delegated_tool_output_is_attributed_without_seeding_composer_h
 }
 
 #[tokio::test]
+async fn replayed_explicit_prompts_render_without_thread_attribution_or_composer_history() {
+    use codex_app_server_protocol::FunctionCallOutputKind::Automation;
+    use codex_app_server_protocol::FunctionCallOutputKind::Delegation;
+    use codex_app_server_protocol::FunctionCallOutputKind::ToolResult;
+
+    let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
+    let assignment = |id: &str, kind, text: &str| AppServerThreadItemPayload::FunctionCallOutput {
+        id: id.to_string(),
+        namespace: Some("tasks".into()),
+        name: "assign".into(),
+        kind,
+        is_steer: false,
+        output: FunctionCallOutputBody::Text(text.into()),
+    };
+    let scheduled = |id: &str, kind, text: &str| AppServerThreadItemPayload::FunctionCallOutput {
+        id: id.to_string(),
+        namespace: Some("agent".into()),
+        name: "automation_run".into(),
+        kind,
+        is_steer: false,
+        output: FunctionCallOutputBody::Text(text.into()),
+    };
+    let items = [
+        assignment("task", Some(Delegation), "Check the build."),
+        assignment(
+            "compact",
+            Some(Delegation),
+            concat!(
+                "<codex_delegation><source_thread_id>source</source_thread_id>",
+                "<source_orbit_id>orbit</source_orbit_id>",
+                "<input>Check `&lt;main&gt;`.</input></codex_delegation>",
+            ),
+        ),
+        AppServerThreadItemPayload::FunctionCallOutput {
+            id: "handoff".into(),
+            namespace: Some("codex_app".into()),
+            name: "handoff_thread".into(),
+            kind: Some(Delegation),
+            is_steer: false,
+            output: FunctionCallOutputBody::Text(
+                concat!(
+                    "<codex_delegation>\n  <source_thread_id>source</source_thread_id>\n",
+                    "  <input>Run tests &amp; report.</input>\n</codex_delegation>",
+                )
+                .into(),
+            ),
+        },
+        assignment("receipt", Some(ToolResult), "Message delivered."),
+        assignment("unmarked", None, "Ordinary output"),
+        assignment("blank", Some(Delegation), "  "),
+        scheduled(
+            "cron",
+            Some(Automation),
+            concat!(
+                "Automation: Daily\nAutomation ID: daily\nAutomation memory: /tmp/memory\n",
+                "Last run: never\n\nReview the build log.",
+            ),
+        ),
+        scheduled(
+            "heartbeat",
+            None,
+            concat!(
+                "<heartbeat><automation_id>a</automation_id>",
+                "<current_time_iso>2026-12-14T12:00:00Z</current_time_iso>",
+                "<instructions>Check for changes.</instructions></heartbeat>",
+            ),
+        ),
+        scheduled("unsupported", Some(Automation), "Scheduled work."),
+        AppServerThreadItemPayload::FunctionCallOutput {
+            id: "follow-up".into(),
+            namespace: Some("tasks".into()),
+            name: "assign".into(),
+            kind: Some(Delegation),
+            is_steer: true,
+            output: FunctionCallOutputBody::Text("Send the report.".into()),
+        },
+    ];
+    for item in &items {
+        chat.replay_thread_item(
+            item.clone(),
+            "turn-1".into(),
+            ReplayKind::ResumeInitialMessages,
+        );
+    }
+    let cells = drain_insert_history(&mut rx);
+    let projected = crate::thread_transcript::thread_items_to_transcript_cells(
+        /*thread_id*/ None,
+        &chat.config.cwd,
+        items,
+        crate::thread_transcript::RawReasoningVisibility::Hidden,
+        /*config*/ None,
+    );
+    let rendered = lines_to_single_string(&cells.concat());
+    // Chat inserts a blank line between messages when it drains history cells.
+    let transcript = projected
+        .iter()
+        .map(|cell| lines_to_single_string(&cell.transcript_lines(/*width*/ 80)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(transcript, rendered);
+    assert_chatwidget_snapshot!("replayed_explicit_prompts", rendered);
+    chat.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(chat.bottom_pane.composer_text(), "");
+}
+
+#[tokio::test]
 async fn replayed_nested_review_prompts_do_not_render_or_seed_composer_history() {
     let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
     let review_hint = "current changes";
@@ -465,6 +576,7 @@ async fn replayed_nested_review_prompts_do_not_render_or_seed_composer_history()
                     ThreadItem::untimed(user_message("review-prompt-1", review_prompt)),
                     ThreadItem::untimed(user_message("review-prompt-2", review_prompt)),
                     ThreadItem::untimed(AppServerThreadItemPayload::AgentMessage {
+                        file_environment: None,
                         moderation: None,
                         id: "review-result".to_string(),
                         text: "review result is retained".to_string(),
@@ -472,6 +584,7 @@ async fn replayed_nested_review_prompts_do_not_render_or_seed_composer_history()
                         memory_citation: None,
                         delivery: None,
                         questions: None,
+                        intelligent_ui: None,
                     }),
                 ],
                 ..app_server_turn(
@@ -514,7 +627,8 @@ async fn replayed_user_message_preserves_text_elements_and_local_images() {
     let configured = crate::session_state::ThreadSessionState {
         read_only_history: false,
         thread_settings_confirmed: true,
-        primary_environment_cwd: None,
+        confirmed_permissions: None,
+        default_environment_cwd: None,
         daybreak_enabled: false,
         windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
         thread_id,
@@ -583,14 +697,15 @@ async fn replayed_user_message_preserves_remote_image_urls() {
     let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
 
     let message = "replayed with remote image".to_string();
-    let remote_image_urls = vec!["https://example.com/image.png".to_string()];
+    let remote_image_urls: Vec<Arc<str>> = vec![Arc::from("https://example.com/image.png")];
 
     let thread_id = ThreadId::new();
     let rollout_file = NamedTempFile::new().unwrap();
     let configured = crate::session_state::ThreadSessionState {
         read_only_history: false,
         thread_settings_confirmed: true,
-        primary_environment_cwd: None,
+        confirmed_permissions: None,
+        default_environment_cwd: None,
         daybreak_enabled: false,
         windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
         thread_id,
@@ -696,7 +811,8 @@ async fn session_configured_syncs_widget_config_permissions_and_cwd() {
     let configured = crate::session_state::ThreadSessionState {
         read_only_history: false,
         thread_settings_confirmed: true,
-        primary_environment_cwd: None,
+        confirmed_permissions: None,
+        default_environment_cwd: None,
         daybreak_enabled: false,
         windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
         thread_id: ThreadId::new(),
@@ -778,7 +894,8 @@ async fn session_configured_preserves_profile_workspace_roots() {
     let configured = crate::session_state::ThreadSessionState {
         read_only_history: false,
         thread_settings_confirmed: true,
-        primary_environment_cwd: None,
+        confirmed_permissions: None,
+        default_environment_cwd: None,
         daybreak_enabled: false,
         windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
         thread_id: ThreadId::new(),
@@ -829,7 +946,8 @@ async fn session_configured_external_sandbox_keeps_external_runtime_policy() {
     let configured = crate::session_state::ThreadSessionState {
         read_only_history: false,
         thread_settings_confirmed: true,
-        primary_environment_cwd: None,
+        confirmed_permissions: None,
+        default_environment_cwd: None,
         daybreak_enabled: false,
         windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
         thread_id: ThreadId::new(),
@@ -865,14 +983,15 @@ async fn session_configured_external_sandbox_keeps_external_runtime_policy() {
 async fn replayed_user_message_with_only_remote_images_renders_history_cell() {
     let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
 
-    let remote_image_urls = vec!["https://example.com/remote-only.png".to_string()];
+    let remote_image_urls: Vec<Arc<str>> = vec![Arc::from("https://example.com/remote-only.png")];
 
     let thread_id = ThreadId::new();
     let rollout_file = NamedTempFile::new().unwrap();
     let configured = crate::session_state::ThreadSessionState {
         read_only_history: false,
         thread_settings_confirmed: true,
-        primary_environment_cwd: None,
+        confirmed_permissions: None,
+        default_environment_cwd: None,
         daybreak_enabled: false,
         windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
         thread_id,
@@ -936,7 +1055,8 @@ async fn replayed_user_message_with_only_local_images_renders_history_cell() {
     let configured = crate::session_state::ThreadSessionState {
         read_only_history: false,
         thread_settings_confirmed: true,
-        primary_environment_cwd: None,
+        confirmed_permissions: None,
+        default_environment_cwd: None,
         daybreak_enabled: false,
         windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
         thread_id,
@@ -1057,6 +1177,7 @@ async fn prompt_edit_stops_streaming_without_submitting_queued_input() {
     let retained_turn = AppServerTurn {
         items: vec![
             ThreadItem::untimed(AppServerThreadItemPayload::AgentMessage {
+                file_environment: None,
                 moderation: None,
                 id: "retained-response".to_string(),
                 text: "retained response".to_string(),
@@ -1064,6 +1185,7 @@ async fn prompt_edit_stops_streaming_without_submitting_queued_input() {
                 memory_citation: None,
                 delivery: None,
                 questions: None,
+                intelligent_ui: None,
             }),
             ThreadItem::untimed(AppServerThreadItemPayload::UserMessage {
                 id: "voice-steer".to_string(),
@@ -1075,6 +1197,7 @@ async fn prompt_edit_stops_streaming_without_submitting_queued_input() {
                 }],
             }),
             ThreadItem::untimed(AppServerThreadItemPayload::AgentMessage {
+                file_environment: None,
                 moderation: None,
                 id: "private-commentary".to_string(),
                 text: "hidden voice commentary".to_string(),
@@ -1082,6 +1205,7 @@ async fn prompt_edit_stops_streaming_without_submitting_queued_input() {
                 memory_citation: None,
                 delivery: None,
                 questions: None,
+                intelligent_ui: None,
             }),
         ],
         ..app_server_turn(
@@ -1092,6 +1216,7 @@ async fn prompt_edit_stops_streaming_without_submitting_queued_input() {
         )
     };
     chat.reset_after_prompt_revert(/*rollout_path*/ None, &[retained_turn]);
+    assert!(chat.turn_lifecycle.has_turn_history);
     chat.pre_draw_tick();
 
     assert_eq!(
@@ -1237,6 +1362,7 @@ async fn replayed_retryable_app_server_error_keeps_turn_running() {
             thread_id: "thread-1".to_string(),
             turn: AppServerTurn {
                 id: "turn-1".to_string(),
+                client_turn_id: None,
                 root_turn_id: None,
                 items_view: codex_app_server_protocol::TurnItemsView::Full,
                 items: Vec::new(),
@@ -1297,7 +1423,8 @@ async fn replayed_reasoning_item_preserves_summary_parts_and_hides_raw_reasoning
     chat.handle_thread_session(crate::session_state::ThreadSessionState {
         read_only_history: false,
         thread_settings_confirmed: true,
-        primary_environment_cwd: None,
+        confirmed_permissions: None,
+        default_environment_cwd: None,
         daybreak_enabled: false,
         windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
         thread_id: ThreadId::new(),
@@ -1352,7 +1479,8 @@ async fn replayed_reasoning_item_shows_raw_reasoning_when_enabled() {
     chat.handle_thread_session(crate::session_state::ThreadSessionState {
         read_only_history: false,
         thread_settings_confirmed: true,
-        primary_environment_cwd: None,
+        confirmed_permissions: None,
+        default_environment_cwd: None,
         daybreak_enabled: false,
         windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
         thread_id: ThreadId::new(),
@@ -1514,22 +1642,25 @@ async fn deferred_mcp_lifecycle_events_keep_fifo_after_stream_finishes() {
         chat.history_render_mode(),
     ));
 
-    chat.on_mcp_tool_call_started(AppServerThreadItemPayload::McpToolCall {
-        environment_id: None,
-        id: "mcp-deferred".to_string(),
-        server: "copilot-bridge".to_string(),
-        tool: "copilot".to_string(),
-        status: codex_app_server_protocol::McpToolCallStatus::InProgress,
-        arguments: json!({"action": "wait"}),
-        app_context: None,
-        mcp_app_resource_uri: None,
-        mcp_app_ui: None,
-        plugin_id: None,
-        read_only_hint: None,
-        result: None,
-        error: None,
-        duration_ms: None,
-    });
+    chat.on_mcp_tool_call_started(
+        AppServerThreadItemPayload::McpToolCall {
+            environment_id: None,
+            id: "mcp-deferred".to_string(),
+            server: "copilot-bridge".to_string(),
+            tool: "copilot".to_string(),
+            status: codex_app_server_protocol::McpToolCallStatus::InProgress,
+            arguments: json!({"action": "wait"}),
+            app_context: None,
+            mcp_app_resource_uri: None,
+            mcp_app_ui: None,
+            plugin_id: None,
+            read_only_hint: None,
+            result: None,
+            error: None,
+            duration_ms: None,
+        },
+        "turn".into(),
+    );
     assert!(!chat.interrupts.is_empty());
 
     chat.stream_controller = None;
@@ -1578,6 +1709,7 @@ async fn live_reasoning_summary_is_not_rendered_twice_when_item_completes() {
             thread_id: "thread-1".to_string(),
             turn: AppServerTurn {
                 id: "turn-1".to_string(),
+                client_turn_id: None,
                 root_turn_id: None,
                 items_view: codex_app_server_protocol::TurnItemsView::Full,
                 items: Vec::new(),
@@ -1639,6 +1771,7 @@ async fn live_reasoning_summary_drops_empty_parts_without_losing_content() {
             thread_id: "thread-1".to_string(),
             turn: AppServerTurn {
                 id: "turn-1".to_string(),
+                client_turn_id: None,
                 root_turn_id: None,
                 items_view: codex_app_server_protocol::TurnItemsView::Full,
                 items: Vec::new(),
@@ -1876,7 +2009,8 @@ async fn thread_snapshot_replayed_stream_recovery_restores_previous_status_heade
     assert_eq!(chat.status_state.current_status.header, "Working");
     assert_eq!(chat.status_state.current_status.details, None);
     assert!(chat.status_state.retry_status_header.is_none());
-    assert!(chat.bottom_pane.status_widget().is_none());
+    let status = chat.bottom_pane.status_widget().unwrap();
+    assert_eq!(status.header(), "Working");
     assert!(chat.active_cell_is_stream_tail());
 }
 
@@ -1896,6 +2030,7 @@ async fn stream_recovery_restores_previous_status_header() {
     assert_eq!(chat.status_state.current_status.header, "Working");
     assert_eq!(chat.status_state.current_status.details, None);
     assert!(chat.status_state.retry_status_header.is_none());
-    assert!(chat.bottom_pane.status_widget().is_none());
+    let status = chat.bottom_pane.status_widget().unwrap();
+    assert_eq!(status.header(), "Working");
     assert!(chat.active_cell_is_stream_tail());
 }

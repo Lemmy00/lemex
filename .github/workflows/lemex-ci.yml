@@ -52,6 +52,12 @@ jobs:
         run: node scripts/verify_deepmerge_patch.cjs
       - name: Audit Node dependencies
         run: pnpm audit
+      - name: Check SDK types and local transport adapters
+        run: |
+          pnpm --filter lemex-sdk run typecheck
+          pnpm --filter lemex-sdk exec jest --runInBand --runTestsByPath \
+            tests/cli.test.ts tests/appServerAuth.test.ts tests/appServer.test.ts \
+            tests/appServerEvents.test.ts tests/appServerGoals.test.ts
       - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8 # 1.99.1
         with:
           components: rustfmt
@@ -69,6 +75,7 @@ jobs:
             .github/workflows/codespell.yml .github/workflows/blob-size-policy.yml
       - name: Verify workspace metadata and architecture
         run: |
+          python3 .github/scripts/verify_lemex_release_toolchains.py --rustc
           python3 .github/scripts/verify_cargo_workspace_manifests.py
           python3 .github/scripts/verify_tui_core_boundary.py
           python3 .github/scripts/verify_bazel_clippy_lints.py
@@ -115,9 +122,9 @@ jobs:
       - uses: ./.github/actions/setup-rusty-v8
         with:
           target: x86_64-unknown-linux-gnu
-      - name: Type-check Lemex and its code-mode host
+      - name: Build Lemex and its code-mode host
         working-directory: codex-rs
-        run: cargo check --locked --bin lemex --bin lemex-code-mode-host
+        run: cargo build --locked --bin lemex --bin lemex-code-mode-host
       - name: Test Lemex provider, history and product boundaries
         working-directory: codex-rs
         env:
@@ -129,10 +136,20 @@ jobs:
           cargo test --locked -p codex-tui --lib history_lists_all_top_level_chats_without_project_or_provider_filter
           cargo test --locked -p codex-tui --lib lemex_keeps_coding_and_voice_without_account_or_pet_commands
           cargo test --locked -p codex-tui --lib chatwidget::tests::model_picker_tests
+          cargo test --locked -p codex-tui --lib configured_api_voice
+          cargo test --locked -p codex-tui --lib thread_links::tests
+          cargo test --locked -p codex-exec --lib event_processor_with_jsonl_output::tests
           cargo test --locked -p codex-tui --lib local_tips_do_not_advertise_removed_desktop_commands
           cargo test --locked -p codex-tui --lib lemex_status_choices_keep_tokens_without_account_reports
           cargo test --locked -p codex-tui --lib fetch_thread_usage_keeps_account_reporting_disabled_with_legacy_auth
           cargo test --locked -p codex-rollout-trace --lib traced_response_item_preserves_reasoning_content_omitted_by_normal_serializer
+      - name: Verify installed chat history and interactive startup
+        working-directory: codex-rs
+        env:
+          CARGO_BIN_EXE_lemex: ${{ github.workspace }}/codex-rs/target/debug/lemex
+        run: |
+          python3 ../scripts/smoke_history.py target/debug/lemex
+          cargo test --locked -p codex-tui --test all default_and_feature_overridden_launches_do_not_discover_existing_daemons
       - name: Test network proxy credential isolation
         working-directory: codex-rs
         env:

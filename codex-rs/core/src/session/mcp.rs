@@ -1,9 +1,14 @@
+use super::mcp_refresh::McpRefreshInvalidationGuard;
+use super::mcp_refresh::McpRefreshPermit;
+use super::mcp_runtime::McpDesiredState;
 use super::*;
 use crate::McpRefreshReason;
 use crate::environment_selection::TurnEnvironmentSnapshot;
 use crate::environment_selection::combine_selected_capability_roots;
+use crate::mcp::McpRuntimeProjection;
 use crate::mcp_tool_call::McpToolApprovalContext;
 use crate::mcp_tool_call::capture_environment_permissions;
+use crate::state::ActiveTurn;
 use crate::turn_timing::profile::IncompleteReason;
 use anyhow::Context;
 use codex_exec_server::ExecutorCapabilityDiscoveryCache;
@@ -39,7 +44,6 @@ use codex_protocol::openai_models::GuardianScope;
 use codex_rmcp_client::Elicitation;
 use rmcp::model::ElicitationAction;
 use serde_json::Map;
-use tokio::sync::SemaphorePermit;
 
 const TOOL_SUGGESTION_ACTION_INSTALL: &str = "install";
 const TOOL_SUGGESTION_ACTION_KEY: &str = "suggest_type";
@@ -75,7 +79,24 @@ impl ElicitationReviewer for GuardianMcpElicitationReviewer {
             let Some(session) = session.upgrade() else {
                 return Ok(None);
             };
-            review_guardian_mcp_elicitation(session, request).await
+            let deny_user_fallback = request.server_name == CODEX_APPS_MCP_SERVER_NAME
+                && session
+                    .services
+                    .thread_extension_data
+                    .get::<crate::DenyUserReviewedAppActions>()
+                    .is_some()
+                && request.elicitation.meta().is_some_and(|meta| {
+                    metadata_str(meta, MCP_ELICITATION_APPROVAL_KIND_KEY)
+                        == Some(MCP_ELICITATION_APPROVAL_KIND_MCP_TOOL_CALL)
+                        && meta.get(MCP_ELICITATION_STRICT_AUTO_REVIEW_KEY)
+                            != Some(&Value::Bool(true))
+                });
+            let response = review_guardian_mcp_elicitation(session, request).await?;
+            // None would ask the MCP router to prompt the user.
+            if deny_user_fallback && response.is_none() {
+                return Ok(Some(mcp_elicitation_decline_without_message()));
+            }
+            Ok(response)
         })
     }
 }
@@ -174,13 +195,18 @@ impl Session {
                         disabled_plugin_ids: &disabled_plugin_ids,
                         environments: McpEnvironmentScope::Selected(&environment_selections),
                     },
-                    &ready_selected_capability_roots,
+                    ready_selected_capability_roots,
+                    &selected_capability_roots,
                     executor_capability_discovery.as_deref(),
                     executor_capability_discovery_v2.as_deref(),
                 )
                 .await;
         let mcp_config = self
-            .project_selected_environment_mcp_servers(config, environments, mcp_projection)
+            .project_selected_environment_mcp_servers(
+                config,
+                environments,
+                std::future::ready(mcp_projection).boxed(),
+            )
             .await
             .config;
         let runtime_context = self.mcp_runtime_context(environments, &host_fallback_cwd);
@@ -209,7 +235,7 @@ impl Session {
         .with_connection_pool(self.services.mcp_manager.connection_pool())
         .with_selected_environments(
             environments.all_selections().into(),
-            environments.ready_environment_handles(),
+            environments.mcp_executors(),
         )
     }
 
@@ -231,7 +257,7 @@ impl Session {
         self: &Arc<Self>,
         captured_executor_discovery_v2: Option<&[ExecutorCapabilityDiscoveryV2Snapshot]>,
     ) {
-        let Ok(_refresh) = self.mcp_refresh.acquire().await else {
+        let Ok(_refresh) = self.mcp_refresh.acquire("reconcile").await else {
             error!("MCP runtime refresh semaphore closed");
             return;
         };
@@ -247,10 +273,21 @@ impl Session {
         loop {
             let environments = self.services.turn_environments.snapshot().await;
             let environment_selections = environments.all_selections();
-            if !self.services.mcp_runtime.current_environments_match(
-                &environment_selections,
-                &environments.ready_environment_handles(),
-            ) {
+            // A reconnect can publish a workspace without changing the pinned transport.
+            let current = self.services.mcp_runtime.current_config();
+            let workspace_changed = current.is_some_and(|config| {
+                environments.registrations().any(|s| {
+                    let id = &s.selection().environment_id;
+                    s.inherited_offline()
+                        && config.environment_cwds.get(id) != s.resolved().map(TurnEnvironment::cwd)
+                })
+            });
+            if workspace_changed
+                || !self.services.mcp_runtime.current_environments_match(
+                    &environment_selections,
+                    &environments.mcp_executors(),
+                )
+            {
                 self.mark_mcp_runtime_dirty(McpRefreshReason::EnvironmentBindingsChanged);
             }
             let auth = self.services.auth_manager.auth_cached();
@@ -279,82 +316,106 @@ impl Session {
                     );
                 }
             }
-            let Some(mut refresh_invalidation) = self.mcp_refresh.claim(self.thread_id) else {
+            let Some(refresh_invalidation) = self.mcp_refresh.claim(self.thread_id) else {
                 return;
             };
             let auth = self.services.auth_manager.auth().await;
             // Keep current MCP authority even when reusing the step's executor inventory.
             let environments = self.services.turn_environments.snapshot().await;
-            let environment_selections = environments.all_selections();
             let desired = self.latest_mcp_desired_state(auth, environments).await;
-            let selected_capability_roots = self
-                .resolve_selected_capability_roots_for_step(&desired.environments)
-                .await;
-            let ready_selected_capability_roots =
-                Self::ready_selected_capability_roots(&selected_capability_roots);
-            let discovered_v2;
-            let executor_capability_discovery_v2 = match captured_executor_discovery_v2 {
-                Some(captured) => Some(captured),
-                None => {
-                    (discovered_v2, _) = self
-                        .executor_capability_discovery_for_step_v2(
-                            &desired.config,
-                            &desired.environments,
-                            /*skill_turn*/ None,
-                        )
-                        .await;
-                    discovered_v2.as_deref()
-                }
-            };
-            let (executor_capability_discovery, _) = self
-                .executor_capability_discovery_for_step(
-                    &desired.config,
-                    &selected_capability_roots,
-                    &desired.environments,
-                    executor_capability_discovery_v2,
-                    /*skill_turn*/ None,
-                )
-                .await;
-            let mcp_projection = self
-                .services
-                .mcp_manager
-                .runtime_config_for_step(
-                    &desired.config,
-                    &self.services.mcp_thread_init,
-                    &self.services.thread_extension_data,
-                    McpThreadIdentity {
-                        auth_changed: !self
-                            .services
-                            .mcp_runtime
-                            .current_auth_matches(desired.auth.as_ref()),
-                        session_source: &desired.session_source,
-                        originator: &desired.originator,
-                        disabled_plugin_ids: &desired.disabled_plugin_ids,
-                        environments: McpEnvironmentScope::Selected(&environment_selections),
-                    },
-                    &ready_selected_capability_roots,
-                    executor_capability_discovery.as_deref(),
-                    executor_capability_discovery_v2,
-                )
-                .await;
             self.publish_mcp_runtime(
                 &desired,
-                mcp_projection,
-                &ready_selected_capability_roots,
+                self.host_mcp_projection(&desired, captured_executor_discovery_v2)
+                    .boxed(),
                 Some(self.mcp_elicitation_reviewer()),
             )
             .await;
-            refresh_invalidation.published = true;
+            self.finish_mcp_refresh(refresh_invalidation);
         }
     }
 
+    async fn host_mcp_projection(
+        &self,
+        desired: &McpDesiredState,
+        captured_executor_discovery_v2: Option<&[ExecutorCapabilityDiscoveryV2Snapshot]>,
+    ) -> McpRuntimeProjection {
+        let selected_capability_roots = self
+            .resolve_selected_capability_roots_for_step(&desired.environments)
+            .await;
+        let ready_selected_capability_roots =
+            Self::ready_selected_capability_roots(&selected_capability_roots);
+        self.host_mcp_projection_with_roots(
+            desired,
+            &selected_capability_roots,
+            ready_selected_capability_roots,
+            captured_executor_discovery_v2,
+        )
+        .await
+    }
+
+    async fn host_mcp_projection_with_roots(
+        &self,
+        desired: &McpDesiredState,
+        selected_capability_roots: &[ResolvedSelectedCapabilityRoot],
+        ready_selected_capability_roots: Vec<SelectedCapabilityRoot>,
+        captured_executor_discovery_v2: Option<&[ExecutorCapabilityDiscoveryV2Snapshot]>,
+    ) -> McpRuntimeProjection {
+        let environment_selections = desired.environments.all_selections();
+        let discovered_v2;
+        let executor_capability_discovery_v2 = match captured_executor_discovery_v2 {
+            Some(captured) => Some(captured),
+            None => {
+                (discovered_v2, _) = self
+                    .executor_capability_discovery_for_step_v2(
+                        &desired.config,
+                        &desired.environments,
+                        /*skill_turn*/ None,
+                    )
+                    .await;
+                discovered_v2.as_deref()
+            }
+        };
+        let (executor_capability_discovery, _) = self
+            .executor_capability_discovery_for_step(
+                &desired.config,
+                selected_capability_roots,
+                &desired.environments,
+                executor_capability_discovery_v2,
+                /*skill_turn*/ None,
+            )
+            .await;
+        self.services
+            .mcp_manager
+            .runtime_config_for_step(
+                &desired.config,
+                &self.services.mcp_thread_init,
+                &self.services.thread_extension_data,
+                McpThreadIdentity {
+                    auth_changed: !self
+                        .services
+                        .mcp_runtime
+                        .current_auth_matches(desired.auth.as_ref()),
+                    session_source: &desired.session_source,
+                    originator: &desired.originator,
+                    disabled_plugin_ids: &desired.disabled_plugin_ids,
+                    environments: McpEnvironmentScope::Selected(&environment_selections),
+                },
+                ready_selected_capability_roots,
+                selected_capability_roots,
+                executor_capability_discovery.as_deref(),
+                executor_capability_discovery_v2,
+            )
+            .await
+    }
+
     /// Refreshes Apps tools on the published thread runtime and returns that client's snapshot.
+    #[tracing::instrument(name = "mcp.runtime.apps_catalog_refresh", skip_all)]
     pub(crate) async fn refresh_codex_apps_tools(
         self: &Arc<Self>,
     ) -> anyhow::Result<codex_mcp::CodexAppsToolSnapshot> {
         let permit = self
             .mcp_refresh
-            .acquire()
+            .acquire("apps_catalog")
             .await
             .context("MCP runtime refresh semaphore closed")?;
         let _in_flight = self.mcp_refresh.apps_refreshes.token();
@@ -367,7 +428,7 @@ impl Session {
         }
         let permit = self
             .mcp_refresh
-            .acquire()
+            .acquire("apps_catalog")
             .await
             .context("MCP runtime refresh semaphore closed")?;
         self.fetch_apps_catalog(permit)
@@ -377,7 +438,7 @@ impl Session {
 
     async fn fetch_apps_catalog(
         self: &Arc<Self>,
-        permit: SemaphorePermit<'_>,
+        permit: McpRefreshPermit<'_>,
     ) -> anyhow::Result<Option<codex_mcp::CodexAppsToolSnapshot>> {
         self.reconcile_mcp_runtime(/*captured_executor_discovery_v2*/ None)
             .await;
@@ -402,72 +463,28 @@ impl Session {
     ) -> anyhow::Result<Vec<codex_mcp::ToolInfo>> {
         let _refresh = self
             .mcp_refresh
-            .acquire()
+            .acquire("apps_hard_refresh")
             .await
             .map_err(|_| anyhow::anyhow!("MCP runtime refresh semaphore closed"))?;
         // This is forced work even when there was no pending invalidation.
-        let mut refresh_invalidation = self
+        let refresh_invalidation = self
             .mcp_refresh
             .claim_forced(self.thread_id, McpRefreshReason::HardRefreshCodexAppsTools);
         let auth = self.services.auth_manager.auth().await;
         let environments = self.services.turn_environments.snapshot().await;
-        let environment_selections = environments.all_selections();
         let desired = self.latest_mcp_desired_state(auth, environments).await;
-        let selected_capability_roots = self
-            .resolve_selected_capability_roots_for_step(&desired.environments)
-            .await;
-        let ready_selected_capability_roots =
-            Self::ready_selected_capability_roots(&selected_capability_roots);
-        let (executor_capability_discovery_v2, _) = self
-            .executor_capability_discovery_for_step_v2(
-                &desired.config,
-                &desired.environments,
-                /*skill_turn*/ None,
-            )
-            .await;
-        let (executor_capability_discovery, _) = self
-            .executor_capability_discovery_for_step(
-                &desired.config,
-                &selected_capability_roots,
-                &desired.environments,
-                executor_capability_discovery_v2.as_deref(),
-                /*skill_turn*/ None,
-            )
-            .await;
-        let mcp_projection = self
-            .services
-            .mcp_manager
-            .runtime_config_for_step(
-                &desired.config,
-                &self.services.mcp_thread_init,
-                &self.services.thread_extension_data,
-                McpThreadIdentity {
-                    auth_changed: !self
-                        .services
-                        .mcp_runtime
-                        .current_auth_matches(desired.auth.as_ref()),
-                    session_source: &desired.session_source,
-                    originator: &desired.originator,
-                    disabled_plugin_ids: &desired.disabled_plugin_ids,
-                    environments: McpEnvironmentScope::Selected(&environment_selections),
-                },
-                &ready_selected_capability_roots,
-                executor_capability_discovery.as_deref(),
-                executor_capability_discovery_v2.as_deref(),
-            )
-            .await;
         let mcp_projection = self
             .project_selected_environment_mcp_servers(
                 &desired.config,
                 &desired.environments,
-                mcp_projection,
+                self.host_mcp_projection(&desired, /*captured_executor_discovery_v2*/ None)
+                    .boxed(),
             )
             .await;
         let selected_plugins = mcp_projection.selected_plugins.clone();
         let input = self.build_mcp_runtime_input(
             &desired,
             mcp_projection,
-            &ready_selected_capability_roots,
             Some(self.mcp_elicitation_reviewer()),
         );
         anyhow::ensure!(
@@ -482,13 +499,24 @@ impl Session {
             .scope(self.services.mcp_runtime.replace_fresh(input))
             .await;
         self.services.thread_extension_data.insert(selected_plugins);
-        refresh_invalidation.published = refreshed.is_ok();
+        if refreshed.is_ok() {
+            self.finish_mcp_refresh(refresh_invalidation);
+        }
         refreshed
     }
 
     pub(super) fn mark_mcp_runtime_dirty(&self, reason: McpRefreshReason) {
+        // Invalidate before a refresh worker can consume the reload.
+        if reason == McpRefreshReason::McpConfigReloaded {
+            self.services.turn_environments.invalidate_mcp_inputs();
+        }
         self.mcp_refresh.invalidate(reason);
         self.services.mcp_runtime.invalidate_apps_tool_refresh();
+    }
+
+    fn finish_mcp_refresh(&self, mut refresh: McpRefreshInvalidationGuard<'_>) {
+        refresh.mark_published();
+        if self.enabled(Feature::McpRefreshReasonTelemetry) {}
     }
 
     #[tracing::instrument(
@@ -499,6 +527,7 @@ impl Session {
     pub(super) async fn mcp_runtime_for_step(
         self: &Arc<Self>,
         turn_context: &TurnContext,
+        model: &str,
         selected_capability_roots: &[ResolvedSelectedCapabilityRoot],
         captured_executor_discovery_v2: Option<&[ExecutorCapabilityDiscoveryV2Snapshot]>,
         required_servers: &[String],
@@ -524,7 +553,7 @@ impl Session {
                 )
                 .await;
         if !recovered_oauth_servers.is_empty()
-            && let Ok(_refresh) = self.mcp_refresh.acquire().await
+            && let Ok(_refresh) = self.mcp_refresh.acquire("oauth_recovery").await
             && self
                 .services
                 .mcp_runtime
@@ -540,13 +569,14 @@ impl Session {
             let active_turn = self.active_turn.lock().await;
             active_turn
                 .as_ref()
-                .and_then(|turn| turn.task.as_ref())
-                .is_some_and(|task| {
-                    task.kind == TaskKind::Regular
-                        && task.turn_context.sub_id == turn_context.sub_id
+                .and_then(ActiveTurn::running)
+                .is_some_and(|running| {
+                    running.kind == TurnKind::Regular
+                        && running.turn_context.sub_id == turn_context.sub_id
                 })
         };
         if is_active_regular_turn {
+            self.mark_cloud_discovery_started();
             // Refresh cloud catalogs without holding the MCP permit or active-turn lock.
             futures::future::join_all(
                 self.services
@@ -576,14 +606,30 @@ impl Session {
         // Keep the binding and its final executor inventory projection together.
         let _refresh = self
             .mcp_refresh
-            .acquire()
+            .acquire("resolve_for_step")
             .await
             .map_err(|_| CodexErr::TurnAborted)?;
         self.reconcile_mcp_runtime(captured_executor_discovery_v2)
             .await;
+        // The refresh permit serializes retries with publication and binding capture.
+        struct FirstMcpCapture;
+        if is_active_regular_turn
+            && turn_context
+                .extension_data
+                .insert_if(FirstMcpCapture, |seen| seen.is_none())
+        {
+            AuthStorageOriginator::from_client_name(&turn_context.originator)
+                .scope(self.services.mcp_runtime.retry_failed_http_startups())
+                .await;
+        }
+        let search_model = (turn_context.config.use_search_mcp == Some(true)
+            && turn_context.apps_enabled()
+            && crate::search_mcp::check_web_run_policy(&turn_context.config).is_ok())
+        .then_some(model);
         self.services
             .mcp_runtime
             .current_binding_with_requirements(
+                search_model,
                 required_servers,
                 &recovered_oauth_servers,
                 required_plugins,
@@ -618,10 +664,11 @@ impl Session {
         v2_snapshots: Option<&[ExecutorCapabilityDiscoveryV2Snapshot]>,
         skill_turn: Option<&TurnContext>,
     ) -> (Option<Arc<ExecutorCapabilityDiscoverySnapshot>>, bool) {
-        if v2_snapshots.is_some() {
+        if self.skip_executor_capability_discovery || v2_snapshots.is_some() {
             return (None, false);
         }
-        let restricted_file_system = environments.primary().map_or_else(
+        // TODO(anp): When rendering permissions, show which environments restrict file reads.
+        let restricted_file_system = environments.turn_environments().next().map_or_else(
             || {
                 !config
                     .permissions
@@ -697,6 +744,9 @@ impl Session {
         &self,
         environments: &TurnEnvironmentSnapshot,
     ) -> Vec<ResolvedSelectedCapabilityRoot> {
+        if self.skip_executor_capability_discovery {
+            return Vec::new();
+        }
         let captured_environments = environments.captured_environments();
         let thread_roots = environments.selected_capability_roots();
         let thread_root_count = thread_roots.len();
@@ -780,21 +830,47 @@ impl Session {
         self.mcp_elicitation_lifecycle_handle
             .get_or_init(|| {
                 let elicitations = self.services.elicitations.clone();
-                codex_mcp::ElicitationLifecycle::new(move || elicitations.register())
+                codex_mcp::ElicitationLifecycle::with_policy(move |policy| match policy {
+                    codex_mcp::ElicitationPolicy::BlockToolResults => elicitations.register(),
+                    codex_mcp::ElicitationPolicy::KeepTurnOpenOnSteer => {
+                        elicitations.register_retained()
+                    }
+                })
             })
             .clone()
     }
 
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "active turn checks and turn state updates must remain atomic"
-    )]
     pub async fn request_mcp_server_elicitation(
         &self,
         turn_context: &TurnContext,
         server_key: McpServerKey,
         request_id: RequestId,
         request: ElicitationRequest,
+    ) -> Option<ElicitationResponse> {
+        let _elicitation = self.services.elicitations.register();
+        self.request_elicitation(
+            turn_context,
+            server_key,
+            request_id,
+            request,
+            /*expected_task*/ None,
+        )
+        .await
+    }
+
+    /// Wait for this reply only. Ordinary MCP requests also pause other tool
+    /// results above. A settings proposal can yield its cell while the agent works.
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "active turn checks and turn state updates must remain atomic"
+    )]
+    pub(crate) async fn request_elicitation(
+        &self,
+        turn_context: &TurnContext,
+        server_key: McpServerKey,
+        request_id: RequestId,
+        request: ElicitationRequest,
+        expected_task: Option<&LiveTurn>,
     ) -> Option<ElicitationResponse> {
         let server_name = server_key.name().to_owned();
         // This callback carries a request ID, not a reliable tool invocation owner.
@@ -808,10 +884,16 @@ impl Session {
                 .turn_timing_state
                 .invalidate_critical_path(&[IncompleteReason::UnattributedUserWait]);
         }
-        let _elicitation = self.services.elicitations.register();
         let (tx_response, rx_response) = oneshot::channel();
         let prev_entry = {
             let mut active = self.active_turn.lock().await;
+            // A yielded cell can outlive its turn. A task-bound confirmation
+            // must never register its reply on a different task.
+            if let Some(expected) = expected_task
+                && expected.running_mut(active.as_mut()?).is_none()
+            {
+                return None;
+            }
             match active.as_mut() {
                 Some(at) => {
                     let mut ts = at.turn_state.lock().await;
@@ -899,7 +981,7 @@ impl Session {
         added_servers: HashMap<String, McpServerConfig>,
         elicitation_reviewer: Option<ElicitationReviewerHandle>,
     ) {
-        let Ok(_refresh) = self.mcp_refresh.acquire().await else {
+        let Ok(_refresh) = self.mcp_refresh.acquire("skill_dependencies").await else {
             error!("MCP runtime refresh semaphore closed");
             return;
         };
@@ -917,7 +999,7 @@ impl Session {
             state.session_configuration.original_config_do_not_use = Arc::new(config);
         }
         // Claim after config mutation, before capturing the state this forced refresh handles.
-        let mut refresh_invalidation = self
+        let refresh_invalidation = self
             .mcp_refresh
             .claim_forced(self.thread_id, McpRefreshReason::SkillMcpDependenciesAdded);
         let auth = self.services.auth_manager.auth().await;
@@ -944,54 +1026,20 @@ impl Session {
                 &captured_environments,
             )
             .await;
-        let environment_selections = environments.all_selections();
         let desired = self.latest_mcp_desired_state(auth, environments).await;
-        let (executor_capability_discovery_v2, _) = self
-            .executor_capability_discovery_for_step_v2(
-                &desired.config,
-                &desired.environments,
-                /*skill_turn*/ None,
-            )
-            .await;
-        let (executor_capability_discovery, _) = self
-            .executor_capability_discovery_for_step(
-                &desired.config,
-                &selected_capability_roots,
-                &desired.environments,
-                executor_capability_discovery_v2.as_deref(),
-                /*skill_turn*/ None,
-            )
-            .await;
-        let mcp_projection = self
-            .services
-            .mcp_manager
-            .runtime_config_for_step(
-                &desired.config,
-                &self.services.mcp_thread_init,
-                &self.services.thread_extension_data,
-                McpThreadIdentity {
-                    auth_changed: !self
-                        .services
-                        .mcp_runtime
-                        .current_auth_matches(desired.auth.as_ref()),
-                    session_source: &desired.session_source,
-                    originator: &desired.originator,
-                    disabled_plugin_ids: &desired.disabled_plugin_ids,
-                    environments: McpEnvironmentScope::Selected(&environment_selections),
-                },
-                &ready_selected_capability_roots,
-                executor_capability_discovery.as_deref(),
-                executor_capability_discovery_v2.as_deref(),
-            )
-            .await;
         self.publish_mcp_runtime(
             &desired,
-            mcp_projection,
-            &ready_selected_capability_roots,
+            self.host_mcp_projection_with_roots(
+                &desired,
+                &selected_capability_roots,
+                ready_selected_capability_roots,
+                /*captured_executor_discovery_v2*/ None,
+            )
+            .boxed(),
             elicitation_reviewer,
         )
         .await;
-        refresh_invalidation.published = true;
+        self.finish_mcp_refresh(refresh_invalidation);
     }
 
     pub(crate) fn ready_selected_capability_roots(
@@ -1014,12 +1062,12 @@ async fn review_guardian_mcp_elicitation(
 ) -> anyhow::Result<Option<ElicitationResponse>> {
     let (turn_context, cancellation_token) = {
         let active = session.active_turn.lock().await;
-        let Some(task) = active.as_ref().and_then(|turn| turn.task.as_ref()) else {
+        let Some(running) = active.as_ref().and_then(ActiveTurn::running) else {
             return Ok(None);
         };
         (
-            Arc::clone(&task.turn_context),
-            task.mcp_elicitation_cancellation.child_token(),
+            Arc::clone(&running.turn_context),
+            running.mcp_elicitation_cancellation.child_token(),
         )
     };
 
@@ -1037,7 +1085,7 @@ async fn review_guardian_mcp_elicitation(
         .and_then(Value::as_str);
     let approval_context = call_id
         .and_then(|call_id| session.mcp_tool_approval_metadata(&request.server_key, call_id));
-    let step_settings = turn_context.next_step_settings.load_full();
+    let step_settings = turn_context.next_step_settings();
     let reviewer = approval_context.as_ref().map_or_else(
         || step_settings.approvals_reviewer(),
         |context| context.review_context.approvals_reviewer,
@@ -1098,49 +1146,47 @@ async fn review_guardian_mcp_elicitation(
                 .effective_permission_profile(),
         )
     };
-    // Full Access skips inference, not the active-turn and cancellation checks.
-    if (user_cua_execution || full_access)
-        && matches!(
-            &request.elicitation,
-            Elicitation::Mcp(rmcp::model::ElicitRequestParams::FormElicitationParams {
-                requested_schema, ..
-            }) if requested_schema.properties.is_empty()
-        )
-    {
-        let decision = if cancellation_token.is_cancelled() {
-            ReviewDecision::Abort
-        } else {
-            ReviewDecision::Approved
-        };
-        return Ok(Some(mcp_elicitation_response_from_guardian_decision(
-            decision,
-            turn_context.model_info(),
-        )));
-    }
-
+    let strict_auto_review = matches!(
+        request
+            .elicitation
+            .meta()
+            .and_then(|meta| meta.get(MCP_ELICITATION_STRICT_AUTO_REVIEW_KEY)),
+        Some(Value::Bool(true))
+    );
+    let connector_id = elicitation_connector_id(&request.elicitation);
     // The invocation identifies the tool event, but a nested elicitation can
     // review a different action and connector than the enclosing JavaScript.
-    let (originating_call_id, guardian_scope) = if let Some(call_id) = call_id
+    let (originating_call_id, guardian_scope, invocation_trace) = if let Some(call_id) = call_id
         && let Some(McpToolApprovalContext {
             invocation: Some(invocation),
+            invocation_trace,
             metadata,
             ..
         }) = approval_context.as_deref()
         && invocation.server == request.server_name
         && is_node_repl_backed_connector(&invocation.server, metadata.connector_id.as_deref())
     {
-        (Some(call_id), GuardianScope::ComputerUse)
+        (
+            Some(call_id),
+            GuardianScope::ComputerUse,
+            invocation_trace.as_ref(),
+        )
     } else {
-        (None, GuardianScope::for_mcp_server(&request.server_name))
+        (
+            None,
+            GuardianScope::for_mcp_server(&request.server_name),
+            None,
+        )
     };
 
-    let require_synchronous_review = matches!(
-        request
-            .elicitation
-            .meta()
-            .and_then(|meta| meta.get(MCP_ELICITATION_SENSITIVE_ACTION_KEY)),
-        Some(Value::Bool(true))
-    );
+    let require_synchronous_review = approval_context.is_none()
+        || matches!(
+            request
+                .elicitation
+                .meta()
+                .and_then(|meta| meta.get(MCP_ELICITATION_SENSITIVE_ACTION_KEY)),
+            Some(Value::Bool(true))
+        );
 
     // Use the issuing step, or the active turn's captured policy when there is no invocation.
     let mut review_context = approval_context
@@ -1154,16 +1200,6 @@ async fn review_guardian_mcp_elicitation(
                 /*reviewed_action_root_turn_id*/ None,
             )
         });
-    let review_config = &review_context.turn().config;
-    let requirements = review_config.config_layer_stack.requirements();
-    let strict_auto_review = matches!(
-        request
-            .elicitation
-            .meta()
-            .and_then(|meta| meta.get(MCP_ELICITATION_STRICT_AUTO_REVIEW_KEY)),
-        Some(Value::Bool(true))
-    );
-    let connector_id = elicitation_connector_id(&request.elicitation);
     // A live Browser invocation can review a nested action with its own identity.
     // Other hosted connectors must still review their registered outer invocation.
     let review_outer_invocation =
@@ -1187,6 +1223,46 @@ async fn review_guardian_mcp_elicitation(
     } else {
         None
     };
+    // A live call ID for another tool cannot authorize a strict encrypted request.
+    if strict_auto_review
+        && verified_invocation.is_none()
+        && request.server_name == CODEX_APPS_MCP_SERVER_NAME
+        && codex_connectors::connector_supports_encrypted_arguments(
+            &mcp_config.plugins,
+            connector_id,
+        )
+    {
+        return Ok(None);
+    }
+    let encrypted_review = strict_auto_review && review_context.encrypted_mcp_call.is_some();
+    // A strict encrypted invocation needs a native verdict even with Full Access.
+    if !encrypted_review
+        && (user_cua_execution || full_access)
+        && matches!(
+            &request.elicitation,
+            Elicitation::Mcp(rmcp::model::ElicitRequestParams::FormElicitationParams {
+                requested_schema, ..
+            }) if requested_schema.properties.is_empty()
+        )
+    {
+        let decision = if cancellation_token.is_cancelled() {
+            ReviewDecision::Abort
+        } else {
+            ReviewDecision::Approved
+        };
+        return Ok(Some(mcp_elicitation_response_from_guardian_decision(
+            decision,
+            &review_context.model_info,
+        )));
+    }
+
+    // Only strict review of the verified outer invocation uses its original arguments.
+    // An elicitation about a different action must not inherit the native call.
+    if !strict_auto_review || verified_invocation.is_none() {
+        review_context.encrypted_mcp_call = None;
+    }
+    let review_config = &review_context.turn().config;
+    let requirements = review_config.config_layer_stack.requirements();
     let tool = verified_invocation.map(|(_, invocation, metadata)| {
         (invocation.tool.as_str(), metadata.tool_title.as_deref())
     });
@@ -1351,8 +1427,19 @@ async fn review_guardian_mcp_elicitation(
         *prompt_permissions = Some(permissions);
     }
     let declined_reason = guardian_request.request.as_ref().err().cloned();
+    let review_span = if let Some(invocation) = invocation_trace
+        && let Some(traceparent) = request.traceparent.as_deref()
+        && let Some(parent) = invocation.verified_callback_parent(traceparent)
+    {
+        let span = info_span!("guardian.mcp.elicitation");
+        codex_otel::set_parent_from_context(&span, parent);
+        span
+    } else {
+        tracing::Span::none()
+    };
     // Release the registry entry before awaiting review. The tool owns its lifetime.
     drop(approval_context);
+    let issuing_model = Arc::clone(&review_context.model_info);
     let decision = crate::guardian::decide_approval(
         session,
         review_context,
@@ -1368,9 +1455,10 @@ async fn review_guardian_mcp_elicitation(
             approval_request_source:
                 codex_protocol::guardian_diagnostics::GuardianApprovalRequestSource::MainTurn,
             external_cancel: Some(cancellation_token),
-            require_synchronous_review,
+            require_synchronous_review: require_synchronous_review || encrypted_review,
         },
     )
+    .instrument(review_span)
     .await;
     Ok(decision.map(|decision| {
         if let Some(reason) = declined_reason {
@@ -1379,7 +1467,7 @@ async fn review_guardian_mcp_elicitation(
                 "declining Guardian MCP elicitation before review");
             return mcp_elicitation_decline_without_message();
         }
-        mcp_elicitation_response_from_guardian_decision(decision, turn_context.model_info())
+        mcp_elicitation_response_from_guardian_decision(decision, &issuing_model)
     }))
 }
 

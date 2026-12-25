@@ -5,11 +5,18 @@ use codex_app_server_protocol::TextElement;
 use codex_app_server_protocol::UserInput;
 
 // Context precedes this delimiter so transcript rendering across Codex surfaces can show the user's request.
-const PROMPT_REQUEST_BEGIN: &str = "## My request for Lemex:";
-const LEGACY_PROMPT_REQUEST_BEGIN: &str = "## My request for Lemex:";
+pub(crate) const REQUEST_HEADING: &str = "## My request for Lemex:";
+const PROMPT_REQUEST_BEGIN: &str = REQUEST_HEADING;
+// Read historical prompts without changing the writer or user-facing brand.
+const LEGACY_PROMPT_REQUEST_BEGIN: &str = "## My request for Codex:";
 
-pub(crate) fn apply_prompt_context_to_user_input(context_text: &str, items: &mut Vec<UserInput>) {
-    let prefix = format!("{context_text}\n{PROMPT_REQUEST_BEGIN}\n");
+/// Return the byte offset of our heading so other context can be added without
+/// mistaking a heading in the user's prompt or IDE selection for the delimiter.
+pub(crate) fn apply_prompt_context_to_user_input(
+    context_text: &str,
+    items: &mut Vec<UserInput>,
+) -> usize {
+    let prefix = format!("{context_text}\n{REQUEST_HEADING}\n");
     if let Some(text_index) = items
         .iter()
         .position(|item| matches!(item, UserInput::Text { .. }))
@@ -40,6 +47,7 @@ pub(crate) fn apply_prompt_context_to_user_input(context_text: &str, items: &mut
             },
         );
     }
+    context_text.len() + 1
 }
 
 pub(crate) fn extract_prompt_request_with_offset(message: &str) -> (&str, usize) {

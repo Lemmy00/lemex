@@ -3,6 +3,40 @@
 use super::*;
 
 impl ChatWidget {
+    pub(crate) fn view_id(&self) -> &crate::backend_id::ThreadViewId {
+        self.app_event_tx.view_id()
+    }
+
+    pub(crate) fn event_sender(&self) -> &AppEventSender {
+        &self.app_event_tx
+    }
+
+    /// Keep painting the live peer after the app mailbox rotates. Its composer
+    /// stays on the old sender, so focusing this thread requires a fresh widget.
+    pub(crate) fn rebind_parked_view(
+        &mut self,
+        app: &AppEventSender,
+        key: crate::backend_id::ThreadKey,
+    ) {
+        self.app_event_tx = app.for_widget(Some(key.backend_id));
+        self.park_view(key);
+    }
+
+    pub(crate) fn park_view(&mut self, key: crate::backend_id::ThreadKey) {
+        self.view_id().set_parked_key(Some(key));
+        if let Some(welcome) = &mut self.model_welcome {
+            welcome.park();
+        }
+        self.statusline_read = None;
+    }
+
+    pub(crate) fn leave_focus(&mut self, key: crate::backend_id::ThreadKey) {
+        self.flush_pending_composer_input();
+        self.park_view(key);
+        self.pending_notification = None;
+        self.run_commit_tick_with_scope(CommitTickScope::Replay);
+    }
+
     pub(crate) fn new_with_app_event(common: ChatWidgetInit) -> Self {
         let mut widget = Self::new_with_op_target(common, CodexOpTarget::AppEvent);
         widget.bottom_pane.enable_agents_navigation();
@@ -36,7 +70,7 @@ impl ChatWidget {
             session_telemetry,
         } = common;
         // Keep asynchronous widget callbacks scoped separately from the app and other widgets.
-        let app_event_tx = AppEventSender::new(app_event_tx.app_event_tx);
+        let app_event_tx = app_event_tx.for_widget(model_catalog.backend);
         let model = model.filter(|m| !m.trim().is_empty());
         let mut config = config;
         config.model = model.clone();
@@ -76,8 +110,9 @@ impl ChatWidget {
             .map(PathUri::from_abs_path)
             .collect();
         let effective_service_tier = crate::service_tier_resolution::effective_service_tier(
-            &config,
-            &local_settings.notices,
+            config.service_tier.as_deref(),
+            local_settings.notices.fast_default_opt_out,
+            config.features.get(),
             &header_model,
             &model_catalog.try_list_models().unwrap_or_default(),
         );
@@ -97,6 +132,7 @@ impl ChatWidget {
             .unwrap_or_else(|| default_keymap.chat.clone());
         let config_panel_tui = local_settings.tui.clone();
         let mut widget = Self {
+            model_welcome: (!is_first_run).then(crate::app::ModelWelcome::default),
             empty_state_animation: std::cell::RefCell::new(empty_state_animation),
             daybreak_enabled: false,
             app_event_tx: app_event_tx.clone(),
@@ -116,6 +152,7 @@ impl ChatWidget {
             bidi_layout: false,
             transcript: TranscriptState::new(active_cell),
             raw_output_mode: local_settings.tui.raw_output_mode,
+            needs_config_rebuild: false,
             config,
             local_settings,
             config_panel_tui,
@@ -125,11 +162,13 @@ impl ChatWidget {
             skills_initial_state: None,
             current_collaboration_mode,
             active_collaboration_mask,
+            effort_before_persistent: HashMap::new(),
             has_chatgpt_account,
             requires_openai_auth,
             has_codex_backend_auth,
             model_catalog,
             model_popup_request_id: None,
+            daybreak_refresh_pending: false,
             cloud_picker_selection: None,
             pending_cloud_turn_settings: None,
             permission_popup_pending: false,
@@ -146,6 +185,7 @@ impl ChatWidget {
             remote_connection: None,
             app_server_path_convention: None,
             statusline_feature_enabled: false,
+            statusline_blocked_by_policy: false,
             statusline_read: None,
             statusline_disconnected: false,
             snapshot_local_images: false,
@@ -160,9 +200,10 @@ impl ChatWidget {
             token_info: None,
             token_usage_pending: false,
             rate_limit_snapshots_by_limit_id: BTreeMap::new(),
+            provider_usage_unavailable_for: None,
             inherited_quota_provider: None,
-            refreshing_status_outputs: Vec::new(),
-            next_status_refresh_request_id: 0,
+            active_status: std::sync::Weak::new(),
+            pending_status_quota: HashMap::new(),
             account_plan: initial_plan_type,
             quota_plan: None,
             plan_type: initial_plan_type,
@@ -176,6 +217,7 @@ impl ChatWidget {
             security_setup_presented: false,
             security_setup_identity: None,
             security_setup_dismissed: false,
+
             automatic_model_switch_state: backend_banners::AutomaticModelSwitchState::default(),
             backend_banner_notice_model: None,
             luna_reserve_notice_account_id: None,
@@ -189,16 +231,18 @@ impl ChatWidget {
             plan_stream_controller: None,
             pending_stream_consolidations: 0,
             pending_clipboard: None,
+            pending_image_paste: None,
             suppress_image_paste_until: Instant::now(),
             copy_last_response_binding,
             running_commands: HashMap::new(),
-            collab_agent_metadata: HashMap::new(),
+            collab_agent_metadata: Arc::default(),
             pending_collab_spawn_requests: HashMap::new(),
             suppressed_exec_calls: HashSet::new(),
             last_unified_wait: None,
             unified_exec_wait_streak: None,
             turn_lifecycle: TurnLifecycleState::new(prevent_idle_sleep),
             safety_recourse: None,
+            pending_safety_rewrite: None,
             realtime_conversation: RealtimeConversationUiState::default(),
             realtime_conversation_available_for_thread: false,
             safety_buffering: SafetyBufferingState::default(),
@@ -210,7 +254,10 @@ impl ChatWidget {
             connectors: ConnectorsState::default(),
             ide_context: IdeContextState::default(),
             plugins_cache: PluginsCacheState::default(),
+            plugin_account_generation: ConnectorScopeGeneration::default(),
+            pending_plugin_mentions_refresh: None,
             plugins_fetch_state: PluginListFetchState::default(),
+            pending_plugin_choices: Vec::new(),
             plugin_remote_sections_loading: false,
             plugin_remote_sections_loaded: false,
             plugin_remote_section_errors: Vec::new(),
@@ -226,13 +273,17 @@ impl ChatWidget {
             review: ReviewState::default(),
             active_hook_cell: None,
             thread_id: None,
+            pending_cloud_thread: None,
+            cloud_task_login: Default::default(),
             thread_name: None,
             thread_rename_block_message: None,
             active_side_conversation: false,
+
             blocks_direct_input: false,
             read_only_thread: None,
             read_only_history: false,
             thread_settings_confirmed: false,
+            confirmed_permissions: None,
             provider_error: None,
             fork_in_progress: false,
             misalignment_policy_violation: None,
@@ -242,6 +293,8 @@ impl ChatWidget {
             interrupted_turn_notice_mode: InterruptedTurnNoticeMode::Default,
             input_queue: InputQueueState::default(),
             thread_stream_disconnected: false,
+            pending_cloud_status: None,
+            intercepted_cloud_completion: None,
             safety_buffering_prompt: None,
             safety_buffering_source: UserMessageSource::Prompt,
             chat_keymap,
@@ -252,6 +305,8 @@ impl ChatWidget {
             suppress_initial_user_message_submit: false,
             pending_notification: None,
             quit_shortcut_expires_at: None,
+            has_alternate_backend: false,
+            has_local_app_server: true,
             new_backend_label: None,
             cloud_environment_name: None,
             quick_dial_menu: false,
@@ -263,7 +318,7 @@ impl ChatWidget {
             current_rollout_path: None,
             current_cwd,
             current_workspace_roots,
-            primary_environment_cwd: None,
+            default_environment_cwd: None,
             workspace_command_runner,
             instruction_source_paths: Vec::new(),
             session_network_proxy: None,
@@ -281,8 +336,8 @@ impl ChatWidget {
             status_line_branch_pending: false,
             status_line_branch_lookup_complete: false,
             status_line_git_summary: None,
-            status_line_git_summary_cwd: None,
-            status_line_git_summary_pending: false,
+            status_line_git_summary_context: None,
+            status_line_git_summary_pending: None,
             status_line_git_summary_lookup_complete: false,
             status_line_workspace_headline: None,
             status_line_workspace_headline_pending_request_id: None,
@@ -299,7 +354,7 @@ impl ChatWidget {
             test_codex_home: None,
         };
 
-        widget.bottom_pane.set_mention_usage_home(
+        widget.bottom_pane.set_picker_usage_home(
             widget.local_settings.codex_home.as_path(),
             widget.local_settings.history.persistence,
         );
@@ -317,10 +372,11 @@ impl ChatWidget {
         widget
             .bottom_pane
             .set_collaboration_modes_enabled(/*enabled*/ true);
-        widget.sync_service_tier_commands();
+        widget.sync_model_commands();
         widget.sync_worktrees_enabled();
         widget.sync_plugins_command_enabled();
         widget.sync_goal_command_enabled();
+
         widget
             .bottom_pane
             .set_voice_command_enabled(/*enabled*/ false);
@@ -330,9 +386,7 @@ impl ChatWidget {
         widget
             .bottom_pane
             .set_connectors_enabled(widget.connectors_enabled());
-        widget
-            .bottom_pane
-            .set_token_activity_command_enabled(widget.has_codex_backend_auth);
+
         widget.refresh_status_surfaces();
 
         widget

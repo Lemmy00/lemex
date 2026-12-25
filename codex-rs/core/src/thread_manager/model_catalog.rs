@@ -39,7 +39,23 @@ pub fn build_startup_models(
     installation_id: String,
     factory: Arc<dyn ModelCatalogFactory>,
 ) -> StartupModels {
-    let runtime_auth = RuntimeAuthSlot::default();
+    build_startup_models_with_runtime_auth(
+        config,
+        credentials,
+        installation_id,
+        factory,
+        RuntimeAuthSlot::default(),
+    )
+}
+
+/// Share the host's runtime registration with clients that start before the model catalog.
+pub fn build_startup_models_with_runtime_auth(
+    config: &Config,
+    credentials: Arc<AuthManager>,
+    installation_id: String,
+    factory: Arc<dyn ModelCatalogFactory>,
+    runtime_auth: RuntimeAuthSlot,
+) -> StartupModels {
     let runtime = runtime_for_config(
         &runtime_auth,
         config,
@@ -169,6 +185,7 @@ impl ThreadModelCatalog {
             == ModelProviderInfo {
                 request_max_retries: self.provider.request_max_retries,
                 stream_max_retries: self.provider.stream_max_retries,
+                websocket_connect_timeout_ms: self.provider.websocket_connect_timeout_ms,
                 supports_websockets: self.provider.supports_websockets,
                 ..provider.clone()
             }

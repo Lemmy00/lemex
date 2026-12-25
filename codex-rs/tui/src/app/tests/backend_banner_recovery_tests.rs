@@ -2,6 +2,7 @@ use super::*;
 use crate::app::rate_limit_refresh::RateLimitReadStatus;
 use crate::app::rate_limit_refresh::RateLimitRefreshOutcome;
 use codex_app_server_protocol::GetAccountRateLimitsResponse;
+use codex_app_server_protocol::SpendControlUnit;
 use pretty_assertions::assert_eq;
 use serde_json::json;
 
@@ -35,10 +36,7 @@ async fn backend_banner_rolling_only_recovery_holds_new_input() -> Result<()> {
     let (mut app, _events, mut ops) = make_test_app_with_channels().await;
     let mut session = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
     let mut tui = crate::tui::test_support::make_test_tui()?;
-    app.chat_widget.handle_thread_session(test_thread_session(
-        ThreadId::new(),
-        app.config.cwd.to_path_buf(),
-    ));
+    app.configure_test_thread(ThreadId::new());
     set_chatgpt_auth(&mut app.chat_widget);
     app.chat_widget.set_model("test-model-a");
     let mut rolling = response_with_banner().rate_limits;
@@ -71,6 +69,7 @@ async fn backend_banner_rolling_only_recovery_holds_new_input() -> Result<()> {
             request_id: 1,
             origin: RateLimitRefreshOrigin::Recovery,
             hard_stop_generation: app.rate_limit_hard_stop_generation,
+            source: RateLimitSource::Account,
             result: Ok(response_with_banner()),
         },
     )
@@ -122,6 +121,7 @@ async fn backend_banner_account_changes_invalidate_pending_recovery() -> Result<
             request_id: pending.0,
             origin: RateLimitRefreshOrigin::Recovery,
             hard_stop_generation: pending.1,
+            source: RateLimitSource::Account,
             result: Ok(current),
         },
     )

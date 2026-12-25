@@ -93,6 +93,10 @@ Development builds also disable incremental compilation by default; set `CARGO_I
 
 ## Import existing configuration
 
+By default, each TUI launch writes its own plaintext diagnostics under `$LEMEX_HOME/log/tui/`. Each run keeps its two most recent files, up to 1 MiB each. At startup the TUI removes runs that have been inactive for 72 hours. These files exclude embedded app-server events and spans and use a fixed filter, so `RUST_LOG=off` does not disable them.
+
+Setting `log_dir` moves these files to `<log_dir>/tui/` and enables an additional `lemex-tui.log` that honors `RUST_LOG`.
+
 To copy configuration and the model catalog from another machine over SSH:
 
 ```sh

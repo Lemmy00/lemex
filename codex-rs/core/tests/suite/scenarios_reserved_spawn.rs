@@ -42,6 +42,7 @@ use wiremock::MockServer;
 async fn host_spawn_fixture(
     server: &MockServer,
     builder: TestCodexBuilder,
+    version: MultiAgentVersion,
     application_network_policy: NetworkPolicy,
     thread_instructions_provider: Option<Arc<dyn ThreadInstructionsProvider>>,
 ) -> Result<(TestCodex, Arc<CodexThread>, Arc<TestAgentControl>)> {
@@ -84,6 +85,7 @@ async fn host_spawn_fixture(
         .build_with_auto_env(server)
         .await?;
     let mut options = test.start_thread_options().await;
+    options.inherited_multi_agent_version = Some(version);
     options
         .thread_extension_init
         .insert(HostToolInvocationLookup);
@@ -95,6 +97,7 @@ async fn host_spawn_fixture(
         name: "host_spawn".into(),
         description: "Ask the host to start a child from this invocation.".into(),
         input_schema: json!({"type": "object", "properties": {}}),
+        output_schema: None,
         defer_loading: false,
     })];
     test.codex.shutdown_and_wait().await?;
@@ -167,11 +170,61 @@ fn create_request(name: &str, fork_history: bool) -> ThreadCreateRequest {
     }
 }
 
-#[test_case::test_case(Some("Keep the custom base instructions."), None; "custom")]
-#[test_case::test_case(Some("Keep the custom base instructions."), Some("Report worker findings concisely."); "subagent override")]
-#[test_case::test_case(None, None; "model owned")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_spawn_resolves_model_and_effort_on_the_invoking_step() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    let (_test, parent, _) = host_spawn_fixture(
+        &server,
+        test_codex()
+            .with_config(|config| config.model_reasoning_effort = Some(ReasoningEffort::High)),
+        MultiAgentVersion::V2,
+        NetworkPolicy::unmanaged(),
+        /*thread_instructions_provider*/ None,
+    )
+    .await?;
+    let call = host_spawn_invocation(
+        &server,
+        &parent,
+        "resolve-worker",
+        TurnInputRequest::user_input(vec![text("Prepare a worker.")]),
+    )
+    .await?;
+    let invocation = parent.tool_invocation(&call.turn_id, &call.call_id)?;
+    let prepare = |model, effort| parent.prepare_child(&invocation, model, effort);
+    let worker = "gpt-5.6-terra";
+    let low = Some(ReasoningEffort::Low);
+    assert_eq!(prepare(None, None).await?.model_overrides, None);
+    assert_eq!(
+        prepare(Some(worker), None).await?.model_overrides,
+        Some((worker.to_owned(), Some(ReasoningEffort::Medium)))
+    );
+    assert_eq!(
+        prepare(None, low.clone()).await?.model_overrides,
+        Some(("gpt-6-astra".to_owned(), low.clone()))
+    );
+    assert_eq!(
+        prepare(Some(worker), low.clone()).await?.model_overrides,
+        Some((worker.to_owned(), low))
+    );
+    assert!(prepare(Some("unknown-model"), None).await.is_err());
+    assert!(
+        prepare(Some(worker), Some(ReasoningEffort::Minimal))
+            .await
+            .is_err()
+    );
+    finish_spawn_tool(&server, &parent, &call).await?;
+    assert!(prepare(None, None).await.is_err());
+    Ok(())
+}
+
+#[test_case::test_case(MultiAgentVersion::V2, Some("Keep the custom base instructions."), None; "custom")]
+#[test_case::test_case(MultiAgentVersion::V2, Some("Keep the custom base instructions."), Some("Report worker findings concisely."); "subagent override")]
+#[test_case::test_case(MultiAgentVersion::V2, None, None; "model owned")]
+#[test_case::test_case(MultiAgentVersion::V3, None, None; "v3 model owned")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prepared_child_instructions_preserve_native_inheritance(
+    version: MultiAgentVersion,
     custom_base: Option<&'static str>,
     subagent_developer: Option<&'static str>,
 ) -> Result<()> {
@@ -193,6 +246,7 @@ async fn prepared_child_instructions_preserve_native_inheritance(
                 .enable(Feature::IncrementalTools)
                 .expect("test config should allow incremental tools");
         }),
+        version,
         NetworkPolicy::unmanaged(),
         /*thread_instructions_provider*/ None,
     )
@@ -205,7 +259,11 @@ async fn prepared_child_instructions_preserve_native_inheritance(
     )
     .await?;
     let context = parent.tool_invocation(&invocation.turn_id, &invocation.call_id)?;
-    let prepared = parent.prepare_child(&context).await?;
+    let prepared = parent
+        .prepare_child(
+            &context, /*model*/ None, /*reasoning_effort*/ None,
+        )
+        .await?;
     let catalog = bundled_models_response()?;
     let parent_model = catalog
         .models
@@ -230,6 +288,7 @@ async fn prepared_child_instructions_preserve_native_inheritance(
     // A portable host forwards prepared instructions into its destination config, then applies
     // the requested child model. Model-owned instructions must still resolve for that model.
     let mut options = test.start_thread_options().await;
+    options.inherited_multi_agent_version = Some(prepared.multi_agent_version);
     options.config.base_instructions = Some(prepared.base_instructions.text);
     options.config.base_instructions_provenance = prepared.base_instructions.provenance;
     options.config.developer_instructions = prepared.developer_instructions;
@@ -244,6 +303,7 @@ async fn prepared_child_instructions_preserve_native_inheritance(
         )]))
         .await?;
     wait_for_successful_turn(&child).await;
+    assert_eq!(child.multi_agent_version(), Some(version));
     let request = mock.single_request();
     let child_model = catalog
         .models
@@ -277,11 +337,17 @@ async fn prepared_child_instructions_preserve_native_inheritance(
     Ok(())
 }
 
-#[test_case::test_case(false; "fresh")]
-#[test_case::test_case(true; "forked")]
+#[test_case::test_case(MultiAgentVersion::V2, false, true; "fresh")]
+#[test_case::test_case(MultiAgentVersion::V2, true, true; "forked")]
+#[test_case::test_case(MultiAgentVersion::V2, true, false; "filtered fork")]
+#[test_case::test_case(MultiAgentVersion::V3, false, true; "v3 fresh")]
+#[test_case::test_case(MultiAgentVersion::V3, true, true; "v3 forked")]
+#[test_case::test_case(MultiAgentVersion::V3, true, false; "v3 filtered fork")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn same_manager_creation_preserves_live_bindings_and_attachments(
+    version: MultiAgentVersion,
     fork_history: bool,
+    preserve_fork_prefix: bool,
 ) -> Result<()> {
     const PR: &str = "openai/codex#123";
     const INITIAL_RULE: &str = "Initial rules.";
@@ -297,12 +363,17 @@ async fn same_manager_creation_preserves_live_bindings_and_attachments(
         test_codex()
             .with_extensions({
                 let mut extensions = codex_extension_api::ExtensionRegistryBuilder::new();
-                extensions.thread_lifecycle_contributor(Arc::new(
-                    super::super::agent_control::HostRuntime,
-                ));
+                extensions
+                    .thread_lifecycle_contributor(Arc::new(super::config_tools::HostedLimit(16)));
                 Arc::new(extensions.build())
             })
-            .with_config(|config| {
+            .with_config(move |config| {
+                config.multi_agent_v2.max_concurrent_threads_per_session = 7;
+                config.multi_agent_v2.preserve_fork_prefix = preserve_fork_prefix;
+                config
+                    .features
+                    .enable(Feature::ConfigTools)
+                    .expect("enable settings on the lead");
                 config.allow_persistent_dynamic_tool_updates = true;
                 config.service_tier = Some("flex".into());
                 config
@@ -310,6 +381,7 @@ async fn same_manager_creation_preserves_live_bindings_and_attachments(
                     .enable(Feature::FastMode)
                     .expect("test config should allow fast mode");
             }),
+        version,
         network_policy.clone(),
         Some(provider.clone()),
     )
@@ -350,9 +422,14 @@ async fn same_manager_creation_preserves_live_bindings_and_attachments(
         source: None,
     }));
     // Tool inheritance reads the current catalog while invocation settings remain captured.
-    assert_eq!(parent.prepare_child(&context).await?.dynamic_tools.len(), 1);
+    let prepare = || {
+        parent.prepare_child(
+            &context, /*model*/ None, /*reasoning_effort*/ None,
+        )
+    };
+    assert_eq!(prepare().await?.dynamic_tools.len(), 1);
     parent.replace_dynamic_tools(Vec::new()).await?;
-    let prepared = parent.prepare_child(&context).await?;
+    let prepared = prepare().await?;
     assert!(prepared.dynamic_tools.is_empty());
     assert_eq!(prepared.disabled_plugin_ids, captured.disabled_plugin_ids);
     assert_eq!(prepared.thread_instructions.as_deref(), Some(INITIAL_RULE));
@@ -388,9 +465,10 @@ async fn same_manager_creation_preserves_live_bindings_and_attachments(
         captured.disabled_plugin_ids
     );
     let worker = test.thread_manager.get_thread(child_id).await?;
+    assert_eq!(worker.multi_agent_version(), Some(version));
     // A handle cannot be used through a different source runtime.
     assert!(matches!(
-        worker.prepare_child(&context).await,
+        worker.prepare_child(&context, /*model*/ None, /*reasoning_effort*/ None).await,
         Err(ThreadSpawnError::Backend(error))
             if error.to_string().contains("tool invocation belongs to a different runtime")
     ));
@@ -401,6 +479,26 @@ async fn same_manager_creation_preserves_live_bindings_and_attachments(
         fork_history,
         "only copied history should be materialized at creation"
     );
+    let check_worker_role = |text: &str| {
+        assert!(
+            text.contains("There are 17 available concurrency slots"),
+            "{text}"
+        );
+        assert!(!text.contains("This limit is configurable."));
+    };
+    if fork_history {
+        // Check the appended child role before its first world-state refresh. The
+        // preserved prefix may also contain the lead's historical instructions.
+        let history = worker.conversation_history_snapshot().await;
+        let Some(ResponseItem::Message { role, content, .. }) = history.items().last() else {
+            anyhow::bail!("missing forked worker role");
+        };
+        assert_eq!(role, "developer");
+        let [ContentItem::InputText { text }] = content.as_slice() else {
+            anyhow::bail!("expected worker instructions");
+        };
+        check_worker_role(text);
+    }
     // Once creation returns, ending the spawning invocation leaves the idle child available.
     finish_spawn_tool(&server, &parent, &invocation).await?;
     let child_request = responses::mount_sse_once(
@@ -429,6 +527,13 @@ async fn same_manager_creation_preserves_live_bindings_and_attachments(
     let child_request = child_request.single_request();
     assert_eq!(child_request.body_json()["service_tier"], "flex");
     assert!(child_request.body_contains_text(UPDATED_RULE));
+    let worker_role = child_request
+        .message_input_texts("developer")
+        .into_iter()
+        .rfind(|text| text.contains("available concurrency slots"))
+        .context("worker concurrency instructions")?;
+    check_worker_role(&worker_role);
+    assert!(!child_request.body_contains_text("There are 7 available concurrency slots"));
     assert!(!child_request.body_contains_text("only as direct tool calls"));
     assert_eq!(
         child_request.body_contains_text(parent_message),
@@ -487,6 +592,7 @@ async fn cancelled_creation_cleans_registered_child() -> Result<()> {
     let (test, parent, controller) = host_spawn_fixture(
         &server,
         test_codex().with_extensions(Arc::new(extensions.build())),
+        MultiAgentVersion::V2,
         NetworkPolicy::unmanaged(),
         /*thread_instructions_provider*/ None,
     )

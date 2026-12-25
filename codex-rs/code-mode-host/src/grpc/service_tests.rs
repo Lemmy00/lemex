@@ -6,6 +6,7 @@ use codex_code_mode_runtime::ToolPreload;
 use futures::FutureExt;
 use futures::StreamExt;
 use pretty_assertions::assert_eq;
+use std::collections::HashMap;
 use std::time::Duration;
 use tokio::time::sleep;
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -105,6 +106,7 @@ pub(super) fn execute_request(
         execution_id: execution_id.to_string(),
         tool_call_id: "outer-call".to_string(),
         source: source.to_string(),
+        namespace_instructions: HashMap::new(),
         enabled_tools: Vec::new(),
         yield_time_ms: Some(1),
         max_output_tokens: None,
@@ -120,6 +122,7 @@ pub(super) fn tool(name: &str) -> proto::ToolDefinition {
         }),
         description: String::new(),
         kind: proto::ToolKind::Function as i32,
+        signature: None,
         input_schema_json: None,
         output_schema_json: None,
     }

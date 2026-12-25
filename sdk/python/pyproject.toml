@@ -5,7 +5,7 @@ build-backend = "uv_build"
 [project]
 name = "openai-codex"
 version = "0.0.0-dev"
-description = "Python SDK for Codex"
+description = "Python SDK for Lemex coding sessions"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
@@ -16,13 +16,13 @@ classifiers = [
   "Intended Audience :: Developers",
   "Topic :: Software Development :: Libraries :: Python Modules",
 ]
-dependencies = ["pydantic>=2.12", "packaging>=26.2", "openai-codex-cli-bin==0.153.4"]
+dependencies = ["pydantic>=2.12", "packaging>=26.2"]
 
 [project.urls]
-Homepage = "https://github.com/openai/codex"
-Repository = "https://github.com/openai/codex"
-Issues = "https://github.com/openai/codex/issues"
-Documentation = "https://github.com/openai/codex/tree/main/sdk/python/docs"
+Homepage = "https://github.com/Lemmy00/lemex"
+Repository = "https://github.com/Lemmy00/lemex"
+Issues = "https://github.com/Lemmy00/lemex/issues"
+Documentation = "https://github.com/Lemmy00/lemex/tree/main/sdk/python/docs"
 
 [dependency-groups]
 format = ["ruff>=0.15.8"]
@@ -34,6 +34,7 @@ test = [
 dev = [
   { include-group = "test" },
   { include-group = "format" },
+  "ty==1.0.0",
 ]
 
 [tool.codex.codegen]
@@ -42,6 +43,10 @@ schema-dir = "../../codex-rs/app-server-protocol/schema/json"
 [tool.pytest.ini_options]
 addopts = "-q"
 testpaths = ["tests"]
+
+[tool.ty.src]
+include = ["src", "tests/test_structured_output.py"]
+exclude = ["src/openai_codex/generated"]
 
 [tool.ruff]
 target-version = "py310"
@@ -68,10 +73,8 @@ combine-as-imports = true
 
 [tool.uv]
 exclude-newer = "7 days"
-exclude-newer-package = { openai-codex-cli-bin = "2026-09-09T06:06:45Z" }
 index-strategy = "first-index"
 
 [tool.uv.pip]
 exclude-newer = "7 days"
-exclude-newer-package = { openai-codex-cli-bin = "2026-09-09T06:06:45Z" }
 index-strategy = "first-index"

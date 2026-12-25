@@ -19,46 +19,23 @@ const ITEM_ID: &str = "exec-patch-approval";
 
 fn changes() -> Vec<FileUpdateChange> {
     vec![
-        FileUpdateChange {
-            path: "a-added.txt".to_string(),
-            kind: PatchChangeKind::Add,
-            diff: "alpha\nbeta\ngamma\ndelta\n".to_string(),
-        },
+        added_file_change("a-added.txt", "alpha\nbeta\ngamma\ndelta\n"),
         FileUpdateChange {
             path: "m-updated.txt".to_string(),
-            kind: PatchChangeKind::Update { move_path: None },
+            path_uri: None,
+            kind: PatchChangeKind::Update {
+                move_path: None,
+                move_path_uri: None,
+            },
             diff: "@@ -1 +1 @@\n-old\n+new\n".to_string(),
         },
         FileUpdateChange {
             path: "z-deleted.txt".to_string(),
+            path_uri: None,
             kind: PatchChangeKind::Delete,
             diff: "removed\n".to_string(),
         },
     ]
-}
-
-fn expected_changes() -> HashMap<PathBuf, FileChange> {
-    HashMap::from([
-        (
-            PathBuf::from("a-added.txt"),
-            FileChange::Add {
-                content: "alpha\nbeta\ngamma\ndelta\n".to_string(),
-            },
-        ),
-        (
-            PathBuf::from("m-updated.txt"),
-            FileChange::Update {
-                unified_diff: "@@ -1 +1 @@\n-old\n+new\n".to_string(),
-                move_path: None,
-            },
-        ),
-        (
-            PathBuf::from("z-deleted.txt"),
-            FileChange::Delete {
-                content: "removed\n".to_string(),
-            },
-        ),
-    ])
 }
 
 fn patch_item() -> ThreadItemPayload {
@@ -99,7 +76,8 @@ async fn enqueue_pending_patch(app: &mut App, thread_id: ThreadId) -> Result<()>
     .await?;
     let request = request(thread_id);
     assert_eq!(
-        app.pending_app_server_requests
+        app.threads
+            .pending_app_server_requests
             .note_server_request(&request),
         None
     );
@@ -153,7 +131,8 @@ fn assert_decision(
     assert_eq!(submitted, vec![(thread_id, expected_op.clone())]);
     let thread_id = thread_id.to_string();
     assert_eq!(
-        app.pending_app_server_requests
+        app.threads
+            .pending_app_server_requests
             .take_resolution(&thread_id, expected_op.clone()),
         Ok(Some(AppServerRequestResolution {
             request_id: AppServerRequestId::Integer(17),
@@ -161,7 +140,8 @@ fn assert_decision(
         }))
     );
     assert_eq!(
-        app.pending_app_server_requests
+        app.threads
+            .pending_app_server_requests
             .take_resolution(&thread_id, expected_op),
         Ok(None)
     );
@@ -227,7 +207,7 @@ async fn active_patch_approval_pager_preserves_changes_and_accepts_once() -> Res
         insta::assert_snapshot!("patch_approval_expanded_inline", normalize_snapshot_paths(expanded));
     });
     let request = open_patch(&mut app, &mut rx);
-    assert_eq!(request.changes, expected_changes());
+    assert_eq!(request.changes, changes());
     assert_eq!(request.id, ITEM_ID);
     app.handle_event(
         &mut tui,
@@ -261,11 +241,12 @@ async fn active_patch_approval_pager_preserves_changes_and_accepts_once() -> Res
     .await?;
     assert!(app.overlay.is_none());
     assert!(
-        app.pending_app_server_requests
+        app.threads
+            .pending_app_server_requests
             .contains_server_request(&self::request(thread_id))
     );
     let mut next_patch = open_patch(&mut app, &mut rx);
-    assert_eq!(next_patch.changes, expected_changes());
+    assert_eq!(next_patch.changes, changes());
     next_patch.id = "next-patch".into();
     app.chat_widget
         .push_approval_request(ApprovalRequest::ApplyPatch(next_patch));
@@ -302,7 +283,7 @@ async fn active_patch_approval_cancel_and_resolved_replay() -> Result<()> {
     let mut tui = crate::tui::test_support::make_test_tui()?;
     enqueue_pending_patch(&mut app, thread_id).await?;
     drain_pending_patch(&mut app, &mut tui).await?;
-    assert_eq!(open_patch(&mut app, &mut rx).changes, expected_changes());
+    assert_eq!(open_patch(&mut app, &mut rx).changes, changes());
     app.chat_widget
         .handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     assert_decision(
@@ -341,6 +322,7 @@ async fn active_patch_approval_preserves_deferred_startup_protection() -> Result
                 thread_id.to_string(),
                 TURN_ID.to_string(),
                 ThreadItemPayload::AgentMessage {
+                    file_environment: None,
                     moderation: None,
                     id: "agent-1".to_string(),
                     text: "streaming".to_string(),
@@ -348,6 +330,7 @@ async fn active_patch_approval_preserves_deferred_startup_protection() -> Result
                     memory_citation: None,
                     delivery: None,
                     questions: None,
+                    intelligent_ui: None,
                 },
                 /*started_at_ms*/ None,
                 /*completed_at_ms*/ 0,
@@ -355,7 +338,7 @@ async fn active_patch_approval_preserves_deferred_startup_protection() -> Result
         ),
         /*replay_kind*/ None,
     );
-    assert_eq!(open_patch(&mut app, &mut rx).changes, expected_changes());
+    assert_eq!(open_patch(&mut app, &mut rx).changes, changes());
     Ok(())
 }
 
@@ -379,7 +362,7 @@ async fn replayed_patch_approval_pager_recovers_stored_turn_changes() {
         },
         /*resume_restored_queue*/ false,
     );
-    assert_eq!(open_patch(&mut app, &mut rx).changes, expected_changes());
+    assert_eq!(open_patch(&mut app, &mut rx).changes, changes());
 }
 
 #[test]

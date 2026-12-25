@@ -2,7 +2,7 @@
 
 Each example folder contains runnable versions:
 
-- `sync.py` (public sync surface: `Codex`)
+- `sync.py` (public sync surface: `Lemex`)
 - `async.py` (public async surface: `AsyncCodex`)
 
 All examples intentionally use only public SDK exports from `openai_codex`
@@ -20,14 +20,14 @@ authorization or approval; example 16 establishes the user's task first.
 - Python `>=3.10`
 - Install the SDK for the same Python interpreter you will use to run examples
 
-Install the published SDK:
+Install the CLI and this source SDK:
 
 ```bash
-python -m pip install openai-codex
+npm install -g @lemmy00/lemex
+python -m pip install ./sdk/python
 ```
 
-The SDK installs its pinned `openai-codex-cli-bin` runtime dependency.
-The pinned runtime version comes from the SDK package dependency.
+The examples use the installed `lemex` executable. They do not download or install a CLI.
 
 ## Run From A Checkout
 
@@ -95,3 +95,5 @@ python examples/01_quickstart_constructor/async.py
   - browser-login handle lifecycle, cancellation, and account inspection
 - `16_external_message/`
   - process an untrusted external notification within a user-authorized task
+- `17_structured_output/`
+  - validate a final response with a Pydantic model and inspect the original text

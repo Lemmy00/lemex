@@ -28,6 +28,9 @@ impl SubscriptionDisplay {
             PlanType::Sci => KnownPlan::Sci.display_name(),
             PlanType::SciPlus => KnownPlan::SciPlus.display_name(),
             PlanType::Unknown => "Unknown",
+            PlanType::HcConsumption => "Usage-based",
+            PlanType::Law => "Law",
+            PlanType::FinServ => "Financial services",
         }
     }
 }

@@ -15,10 +15,13 @@ mod outbound_proxy;
 
 pub use codex_config::types::AuthCredentialsStoreMode;
 pub use codex_http_client::BuildCustomCaTransportError as BuildLoginHttpClientError;
+mod device_login;
+pub use device_login::prefer_device_login;
 
 pub use auth::AccountOAuthGrant;
 pub use auth::AccountOAuthGrantLease;
 pub use auth::AccountOAuthGrantRevision;
+pub use auth::AddAccountLogin;
 pub use auth::AgentIdentityAuthPolicy;
 pub use auth::AuthChangeState;
 pub use auth::AuthConfig;
@@ -43,7 +46,12 @@ pub use auth::REFRESH_TOKEN_URL_OVERRIDE_ENV_VAR;
 pub use auth::REVOKE_TOKEN_URL_OVERRIDE_ENV_VAR;
 pub use auth::RefreshTokenError;
 pub use auth::RequestAuthChange;
+pub use auth::SavedAccount;
+pub use auth::SavedAccountWorkspaceLoader;
+pub use auth::SavedSessionMetadata;
+pub use auth::SavedWorkspace;
 pub use auth::UnauthorizedRecovery;
+pub use auth::WorkloadIdentityAccount;
 pub use auth::default_client;
 pub use auth::enforce_login_restrictions;
 pub use auth::is_workload_identity_selected;
@@ -75,6 +83,7 @@ pub use oauth_session::subscribe_oauth_session_status as subscribe_gateway_auth_
 pub use oauth_session::OAuthLoginAttempt;
 pub use oauth_session::OAuthLoginControl;
 pub use oauth_session::OAuthRequestCredentials;
+pub use oauth_session::OAuthSessionBinding;
 pub use oauth_session::OAuthSessionConfig;
 pub use oauth_session::OAuthSessionError;
 pub use oauth_session::OAuthSessionManager;

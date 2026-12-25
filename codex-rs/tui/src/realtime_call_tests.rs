@@ -59,7 +59,12 @@ async fn create_call(client: &Client, config: &Config) -> Result<()> {
         "cwd": config.cwd, "cliVersion": "test", "source": "cli", "turns": [],
     }))?;
     let call = client
-        .create(config, &thread, "offer-sdp".to_string())
+        .create(
+            config,
+            super::CallBackend::Local,
+            &thread,
+            "offer-sdp".to_string(),
+        )
         .await
         .map_err(|error| anyhow::anyhow!("{error:#}"))?;
     assert_eq!(
@@ -81,6 +86,9 @@ async fn local_calls_share_runtime_and_follow_auth_changes() -> Result<()> {
                 .loader_overrides(LoaderOverrides::without_managed_config_for_tests())
                 .build()
                 .await?;
+            config.model_provider_id = "openai".into();
+            config.model_provider =
+                codex_model_provider_info::ModelProviderInfo::create_openai_provider(None);
             config.cli_auth_credentials_store_mode = AuthCredentialsStoreMode::File;
             config.realtime.session_type = RealtimeWsMode::Conversational;
             config.runtime_auth_mode = mode;
@@ -223,91 +231,84 @@ async fn local_calls_share_runtime_and_follow_auth_changes() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn local_calls_require_chatgpt_even_with_provider_credentials() -> Result<()> {
-    skip_if_no_network!(Ok(()));
-    if std::env::var(PROBE_SERVER).is_ok() {
-        let home = tempfile::tempdir()?;
-        let mut config = ConfigBuilder::default()
-            .codex_home(home.path().to_path_buf())
-            .loader_overrides(LoaderOverrides::without_managed_config_for_tests())
-            .build()
-            .await?;
-        config.cli_auth_credentials_store_mode = AuthCredentialsStoreMode::File;
-        config.realtime.session_type = RealtimeWsMode::Conversational;
-        config
-            .features
-            .set_enabled(Feature::RuntimeAgentInstances, /*enabled*/ false)?;
-        let client = Client::default();
-        login_with_api_key(
-            config.codex_home.as_path(),
-            KEY_A,
-            config.cli_auth_credentials_store_mode,
-            config.auth_keyring_backend_kind(),
-        )?;
-        assert!(create_call(&client, &config).await.is_err());
-        sign_in(&config, KEY_A)?;
-        create_call(&client, &config).await?;
-        std::fs::write(home.path().join("auth.json"), "malformed credentials")?;
-
-        let original_provider = config.model_provider.clone();
-        config.model_provider.experimental_bearer_token = Some(KEY_B.into());
-        assert!(create_call(&client, &config).await.is_err());
-
-        config.model_provider = original_provider.clone();
-        config.model_provider.env_key = Some("TUI_TEST_PROVIDER_KEY".to_string());
-        assert!(create_call(&client, &config).await.is_err());
-
-        config.model_provider = original_provider.clone();
-        config.model_provider.requires_openai_auth = false;
-        let (command, args) = if cfg!(windows) {
-            ("cmd.exe", vec!["/C".to_string(), format!("echo {KEY_B}")])
-        } else {
-            ("sh", vec!["-c".to_string(), format!("printf %s {KEY_B}")])
-        };
-        config.model_provider.auth = Some(ModelProviderAuthInfo {
-            command: command.to_string(),
-            args: args.into_iter().map(Into::into).collect(),
-            timeout_ms: NonZeroU64::new(5_000).context("nonzero timeout")?,
-            refresh_interval_ms: 300_000,
-            cwd: config.cwd.clone(),
-        });
-        assert!(create_call(&client, &config).await.is_err());
-
-        config.model_provider = original_provider;
-        assert!(create_call(&client, &config).await.is_err());
-        return Ok(());
-    }
-
+#[tokio::test]
+async fn configured_api_voice_uses_only_its_provider_endpoint_and_key() -> Result<()> {
     let server = MockServer::start().await;
-    for (key, calls) in [(KEY_A, 1), (KEY_B, 0)] {
-        Mock::given(method("POST"))
-            .and(path("/backend-api/codex/realtime/calls"))
-            .and(wiremock::matchers::header(
-                "authorization",
-                format!("Bearer {key}"),
-            ))
-            .respond_with(
-                ResponseTemplate::new(201)
-                    .insert_header("location", "/realtime/calls/rtc_tui")
-                    .set_body_string("answer-sdp"),
-            )
-            .expect(calls)
-            .mount(&server)
-            .await;
-    }
-    run_harness_through_proxy_with_env(
-        &server,
-        "realtime_call::tests::local_calls_require_chatgpt_even_with_provider_credentials",
-        /*realtime_target*/ None,
-        &[
-            ("LEMEX_API_KEY", None),
-            ("OPENAI_API_KEY", None),
-            ("LEMEX_ACCESS_TOKEN", None),
-            ("TUI_TEST_PROVIDER_KEY", Some(KEY_B)),
-        ],
-    )
-    .await?;
+    Mock::given(method("POST"))
+        .and(path("/voice-provider/v1/live"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            format!("Bearer {KEY_B}"),
+        ))
+        .respond_with(
+            ResponseTemplate::new(201)
+                .insert_header("location", "/realtime/calls/rtc_tui")
+                .set_body_string("answer-sdp"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let home = tempfile::tempdir()?;
+    let mut config = ConfigBuilder::default()
+        .codex_home(home.path().to_path_buf())
+        .loader_overrides(LoaderOverrides::without_managed_config_for_tests())
+        .build()
+        .await?;
+    config.cli_auth_credentials_store_mode = AuthCredentialsStoreMode::File;
+    config.realtime.session_type = RealtimeWsMode::Conversational;
+    config
+        .features
+        .set_enabled(Feature::RuntimeAgentInstances, false)?;
+    // The local saved RCP key must not replace a configured provider's explicit key.
+    login_with_api_key(
+        config.codex_home.as_path(),
+        KEY_A,
+        config.cli_auth_credentials_store_mode,
+        config.auth_keyring_backend_kind(),
+    )?;
+    config.model_provider_id = "voice-test-provider".into();
+    config.model_provider = codex_model_provider_info::ModelProviderInfo {
+        name: "Voice test provider".into(),
+        base_url: Some(format!("{}/voice-provider/v1", server.uri())),
+        experimental_bearer_token: Some(KEY_B.into()),
+        request_max_retries: Some(0),
+        ..Default::default()
+    };
+    create_call(&Client::default(), &config).await?;
     server.verify().await;
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn configured_api_voice_requires_its_own_credentials() -> Result<()> {
+    let server = MockServer::start().await;
+    let home = tempfile::tempdir()?;
+    let mut config = ConfigBuilder::default()
+        .codex_home(home.path().to_path_buf())
+        .loader_overrides(LoaderOverrides::without_managed_config_for_tests())
+        .build()
+        .await?;
+    config.cli_auth_credentials_store_mode = AuthCredentialsStoreMode::File;
+    config.realtime.session_type = RealtimeWsMode::Conversational;
+    config
+        .features
+        .set_enabled(Feature::RuntimeAgentInstances, false)?;
+    login_with_api_key(
+        config.codex_home.as_path(),
+        KEY_A,
+        config.cli_auth_credentials_store_mode,
+        config.auth_keyring_backend_kind(),
+    )?;
+    config.model_provider_id = "isolated-voice-provider".into();
+    config.model_provider = codex_model_provider_info::ModelProviderInfo {
+        name: "Isolated voice provider".into(),
+        base_url: Some(format!("{}/v1", server.uri())),
+        env_key: Some("LEMEX_TEST_ABSENT_VOICE_PROVIDER_KEY".into()),
+        request_max_retries: Some(0),
+        ..Default::default()
+    };
+    assert!(create_call(&Client::default(), &config).await.is_err());
+    assert!(server.received_requests().await.unwrap().is_empty());
     Ok(())
 }

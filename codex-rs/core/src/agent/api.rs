@@ -88,8 +88,11 @@ pub trait AgentControl: Send + Sync {
     /// authority. Success makes the child available for attachment through its thread manager.
     fn ensure_child_loaded(&self, parent: ThreadId, child: ThreadId) -> BoxFuture<'_, Result<()>>;
 
-    /// Stop current work and return the pre-interrupt snapshot. V2 rejects root/self
-    /// targets and tolerates known unloaded agents; other modes retain direct-ID interruption.
+    /// Stop current work and return the pre-interrupt snapshot.
+    /// V2 and V3 reject root and self targets and treat known unloaded workers as
+    /// already stopped. Other modes interrupt by ID.
+    /// For a loaded worker, V3 waits for the interrupted turn to release its execution
+    /// slot. Queued work can reclaim the slot immediately.
     fn interrupt(
         &self,
         caller: ThreadId,
@@ -134,12 +137,13 @@ pub trait AgentControl: Send + Sync {
     fn record_usage(&self, usage: Option<TokenUsage>, hook_units: f64)
     -> BoxFuture<'_, Result<()>>;
 
-    /// Report the terminal result to the parent and completion activity to the task
-    /// initiator. Local delivery remains best effort and uses the reporting runtime's
-    /// diagnostic trace; it is not deduplicated.
+    /// Report completion activity and deliver results according to the worker's version.
+    /// V3 workers send successful results explicitly. Local delivery is best effort.
     fn turn_finished<'a>(
         &'a self,
         outcome: AgentTurnOutcome,
+        version: MultiAgentVersion,
+        completed_response_id: Option<String>,
         trace: &'a ThreadTraceContext,
     ) -> BoxFuture<'a, ()>;
 
@@ -213,6 +217,8 @@ pub enum AgentInput {
         mode: MessageDeliveryMode,
         /// Native tool invocation to link when the recipient commits this message to history.
         source_tool_call_id: Option<ToolCallId>,
+        /// Response that dispatched work or sent a report to the direct parent.
+        source_response_id: Option<String>,
     },
 }
 

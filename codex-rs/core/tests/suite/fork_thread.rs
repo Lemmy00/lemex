@@ -4,14 +4,17 @@ use codex_core::ForkSnapshot;
 use codex_core::NewThread;
 use codex_core::TurnInputRequest;
 use codex_core::parse_turn_item;
+use codex_features::Feature;
 use codex_history::InitialHistory;
 use codex_history::ResumedHistory;
+use codex_history::RolloutEventMetadata;
 use codex_history::RolloutItem;
 use codex_protocol::ThreadId;
 use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::items::TurnItem;
 use codex_protocol::mcp::ClientMcpExtensions;
 use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::ItemCompletedEvent;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadSettingsAppliedEvent;
 use codex_protocol::protocol::ThreadSettingsOverrides;
@@ -20,6 +23,7 @@ use codex_protocol::user_input::UserInput;
 use codex_thread_store::InMemoryThreadStore;
 use codex_thread_store::InheritedHistoryVisibility;
 use codex_thread_store::PreparedFork;
+use codex_thread_store::ThreadStoreCreatePreparation;
 use core_test_support::responses::ev_completed;
 use core_test_support::responses::ev_response_created;
 use core_test_support::responses::sse;
@@ -28,6 +32,7 @@ use core_test_support::submit_thread_settings;
 use core_test_support::test_codex::test_codex;
 use core_test_support::wait_for_event;
 use pretty_assertions::assert_eq;
+use serde_json::json;
 use wiremock::Mock;
 use wiremock::MockServer;
 use wiremock::ResponseTemplate;
@@ -66,8 +71,44 @@ async fn prepared_fork_passes_inherited_history_visibility_to_store() -> anyhow:
     Ok(())
 }
 
+/// A supplied creation preparation must select the prepared store path instead of silently
+/// repeating ordinary thread creation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ephemeral_fork_skips_stored_title_lookup() -> anyhow::Result<()> {
+async fn prepared_fork_uses_prepared_store_creation() -> anyhow::Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = MockServer::start().await;
+    let test = test_codex().build_with_auto_env(&server).await?;
+    let prepared = PreparedFork::with_source_revalidation(
+        test.session_configured.thread_id,
+        /*history_base*/ None,
+        Arc::new(Vec::new()),
+    );
+    let mut options = test.start_thread_options().await;
+    options.create_preparation = Some(ThreadStoreCreatePreparation::new(()));
+
+    let Err(error) = test
+        .thread_manager
+        .fork_prepared_thread(options, prepared, InheritedHistoryVisibility::Full)
+        .await
+    else {
+        anyhow::bail!("prepared fork unexpectedly used ordinary thread creation");
+    };
+    assert!(
+        matches!(
+            error.details(),
+            CodexErrorDetails::UnsupportedOperation(message)
+                if message == "create_thread_with_preparation is not supported yet"
+        ),
+        "unexpected prepared fork error: {error}"
+    );
+    Ok(())
+}
+
+/// A prepared fork must pass its resolved boundary turn to the thread-store backend creating the
+/// child, so remote stores do not have to rediscover it.
+#[tokio::test]
+async fn prepared_fork_passes_boundary_turn_to_store() -> anyhow::Result<()> {
     skip_if_no_network!(Ok(()));
 
     let server = MockServer::start().await;
@@ -76,14 +117,53 @@ async fn ephemeral_fork_skips_stored_title_lookup() -> anyhow::Result<()> {
         .with_thread_store(store.clone())
         .build_with_auto_env(&server)
         .await?;
-    let mut config = test.config.clone();
-    config.ephemeral = true;
+    let expected_turn_id = "turn-at-fork-boundary".to_string();
+    let mut prepared = PreparedFork::with_source_revalidation(
+        test.session_configured.thread_id,
+        /*history_base*/ None,
+        Arc::new(Vec::new()),
+    );
+    prepared.last_inherited_turn_id = Some(expected_turn_id.clone());
+
+    let child = test
+        .thread_manager
+        .fork_prepared_thread(
+            test.start_thread_options().await,
+            prepared,
+            InheritedHistoryVisibility::Full,
+        )
+        .await?;
+    let create_params = store
+        .created_thread_params(child.thread_id)
+        .await
+        .expect("child creation parameters");
+
+    assert_eq!(create_params.last_inherited_turn_id, Some(expected_turn_id));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ephemeral_start_and_fork_skip_stored_title_lookup() -> anyhow::Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = MockServer::start().await;
+    let store = Arc::new(InMemoryThreadStore::default());
+    let mut test = test_codex()
+        .with_thread_store(store.clone())
+        .build_with_auto_env(&server)
+        .await?;
+    test.config.ephemeral = true;
     let reads_before = store.calls().await.read_thread;
+
+    test.thread_manager
+        .start_thread(test.start_thread_options().await)
+        .await?;
+    assert_eq!(store.calls().await.read_thread, reads_before);
 
     test.thread_manager
         .fork_thread_from_history(
             ForkSnapshot::Interrupted,
-            codex_core::StartThreadOptions::new(config),
+            test.start_thread_options().await,
             InitialHistory::Resumed(ResumedHistory {
                 history_revision: None,
                 conversation_id: test.session_configured.thread_id,
@@ -318,6 +398,69 @@ async fn fork_thread_from_history_does_not_require_source_rollout_path() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn copied_paginated_fork_persists_inherited_history() {
     assert_copied_fork_persists_inherited_history(ThreadHistoryMode::Paginated).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copied_paginated_fork_uses_child_mcp_argument_policy() -> anyhow::Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = MockServer::start().await;
+    let test = test_codex()
+        .with_history_mode(ThreadHistoryMode::Paginated)
+        .build_with_auto_env(&server)
+        .await?;
+    let arguments = json!({"message": "x".repeat(256 * 1024)});
+    let completion = RolloutItem::EventMsg {
+        event: EventMsg::ItemCompleted(ItemCompletedEvent {
+            thread_id: test.session_configured.thread_id,
+            turn_id: "turn-1".to_string(),
+            item: TurnItem::McpToolCall(serde_json::from_value(json!({
+                "id": "call", "server": "test", "tool": "echo", "status": "completed",
+                "arguments": arguments, "result": {"content": []}
+            }))?),
+            content_token_count: None,
+            started_at_ms: None,
+            completed_at_ms: 1,
+        }),
+        metadata: Some(RolloutEventMetadata {
+            persist_full_mcp_arguments: true,
+            ..Default::default()
+        }),
+    };
+    test.codex
+        .append_rollout_items(std::slice::from_ref(&completion))
+        .await?;
+    test.codex.flush_rollout().await?;
+    let path = test.codex.rollout_path().expect("parent rollout");
+    let saved = codex_rollout::RolloutRecorder::get_rollout_history(&path).await?;
+    let in_memory = InitialHistory::Forked(vec![completion]);
+
+    // The disk copy has lost the parent's opt-out. The in-memory copy still carries it.
+    for (history, truncate, expected) in [(saved, false, arguments), (in_memory, true, json!(null))]
+    {
+        let mut options = test.start_thread_options().await;
+        options.history_mode = Some(ThreadHistoryMode::Paginated);
+        options
+            .config
+            .features
+            .set_enabled(Feature::TruncateMcpArguments, truncate)?;
+        let child = test
+            .thread_manager
+            .fork_thread_from_history(ForkSnapshot::Interrupted, options, history)
+            .await?;
+        let items = read_rollout_items(&child.thread.rollout_path().expect("child rollout"));
+        let actual = items.iter().find_map(|item| match item.event_msg()? {
+            EventMsg::ItemCompleted(ItemCompletedEvent {
+                item: TurnItem::McpToolCall(call),
+                ..
+            }) => Some(&call.arguments),
+            _ => None,
+        });
+        assert!(
+            actual == Some(&expected),
+            "unexpected arguments with truncate={truncate}"
+        );
+    }
+    Ok(())
 }
 
 async fn assert_copied_fork_persists_inherited_history(history_mode: ThreadHistoryMode) {

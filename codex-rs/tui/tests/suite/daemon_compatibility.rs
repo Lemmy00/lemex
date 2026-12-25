@@ -12,6 +12,18 @@ fn default_and_feature_overridden_launches_do_not_discover_existing_daemons() ->
         let cwd = codex_utils_cargo_bin::repo_root()?;
         let home = tempfile::tempdir_in("/tmp")?;
         write_test_config_with_bundled_models(home.path(), &cwd)?;
+        let config_path = home.path().join("config.toml");
+        let config = std::fs::read_to_string(&config_path)?.replace(
+            "model_provider = \"openai\"",
+            "model_provider = \"pty-test\"",
+        );
+        std::fs::write(
+            &config_path,
+            format!(
+                "{config}\n[model_providers.pty-test]\nname = \"PTY test provider\"\nbase_url = \"http://127.0.0.1:9/v1\"\n"
+            ),
+        )?;
+
         let socket = codex_app_server_client::app_server_control_socket_path(home.path())?;
         std::fs::create_dir_all(socket.parent().unwrap())?;
         let listener = std::os::unix::net::UnixListener::bind(socket.as_path())?;
@@ -21,12 +33,7 @@ fn default_and_feature_overridden_launches_do_not_discover_existing_daemons() ->
         } else {
             vec!["-c", "features.api_key_model_discovery=true"]
         };
-        let mut terminal = PtyCodex::start(&cwd, home, &args)?;
-        terminal.wait_for_screen("Background server has incompatible feature settings")?;
-        let listener = tokio::time::timeout(std::time::Duration::from_secs(/*secs*/ 5), server)
-            .await
-            .context("recovery prompt appeared without a completed daemon version probe")???;
-        terminal.write_input(b"1")?;
+        let mut terminal = PtyCodex::start_cli(&cwd, home, &args)?;
         terminal.wait_for_startup()?;
         terminal.write_input(b"\x1b[200~/status\x1b[201~")?;
         terminal.wait_for_screen("/status")?;

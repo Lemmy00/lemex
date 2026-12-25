@@ -1,4 +1,4 @@
-"""Python SDK for running Codex workflows.
+"""Python SDK for running Lemex coding workflows.
 
 Start with :class:`Codex` for synchronous applications or
 :class:`AsyncCodex` for async applications. Most programs create a thread and
@@ -12,6 +12,7 @@ run a turn::
         print(result.final_response)
 """
 
+from ._output import OutputParseError, ParsedTurnResult
 from ._version import __version__
 from .api import (
     ApprovalMode,
@@ -69,6 +70,7 @@ __all__ = [
     "AsyncThread",
     "TurnHandle",
     "AsyncTurnHandle",
+    "ParsedTurnResult",
     "TurnResult",
     "Input",
     "InputItem",
@@ -81,6 +83,7 @@ __all__ = [
     "MentionInput",
     "retry_on_overload",
     "CodexError",
+    "OutputParseError",
     "TransportClosedError",
     "JsonRpcError",
     "CodexRpcError",
@@ -93,3 +96,9 @@ __all__ = [
     "RetryLimitExceededError",
     "is_retryable_error",
 ]
+
+# Keep upstream import names compatible while presenting Lemex to new callers.
+Lemex = Codex
+AsyncLemex = AsyncCodex
+
+__all__ += ["Lemex", "AsyncLemex"]

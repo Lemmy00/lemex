@@ -1,6 +1,6 @@
-# OpenAI Codex Python SDK - API Reference
+# Lemex Python SDK - API Reference
 
-Public surface of `openai_codex` for Codex workflows.
+Public surface of `openai_codex` for Lemex workflows.
 
 Turn streams are routed by turn ID so one client can consume multiple active turns concurrently.
 Thread starts default to `ApprovalMode.auto_review`; turn starts accept an optional `approval_mode` override.
@@ -22,7 +22,9 @@ from openai_codex import (
     AsyncThread,
     TurnHandle,
     AsyncTurnHandle,
+    ParsedTurnResult,
     TurnResult,
+    OutputParseError,
     Input,
     InputItem,
     RunInput,
@@ -50,9 +52,9 @@ from openai_codex.types import (
 
 - Version: `openai_codex.__version__`
 - Requires Python >= 3.10
-- Public Codex protocol value and event types live in `openai_codex.types`
+- Public Lemex protocol value and event types live in `openai_codex.types`
 
-## Codex (sync)
+## Lemex (sync)
 
 ```python
 Codex(config: CodexConfig | None = None)
@@ -98,7 +100,7 @@ select a style; model instructions define the tone.
 
 Python `None` or omitting the option leaves it unset. Explicit `Personality.none`
 (wire value `"none"`) strips the literal `# Personality` section the next time
-Codex prepares instructions from the model catalog, such as when starting a
+Lemex prepares instructions from the model catalog, such as when starting a
 thread or switching models. It does not change explicitly supplied base
 instructions or rewrite an existing thread's instructions when resuming or
 starting a turn. Either legacy value can replace a previous `Personality.none`
@@ -183,7 +185,7 @@ attempt. API-key login completes synchronously and does not return a handle.
 
 ### Thread
 
-- `run(input: RunInput, *, approval_mode=None, cwd=None, effort=None, model=None, output_schema=None, personality=None, sandbox: Sandbox | None = None, service_tier=None, source=None, summary=None, turn_service_tier=None) -> TurnResult`
+- `run(input: RunInput, *, approval_mode=None, cwd=None, effort=None, model=None, output_schema=None, personality=None, sandbox: Sandbox | None = None, service_tier=None, source=None, summary=None, turn_service_tier=None, output_type=None) -> TurnResult`
 - `turn(input: RunInput, *, approval_mode=None, cwd=None, effort=None, model=None, output_schema=None, personality=None, sandbox: Sandbox | None = None, service_tier=None, source=None, summary=None, turn_service_tier=None) -> TurnHandle`
 - `read(*, include_turns: bool = False) -> ThreadReadResponse`
 - `set_name(name: str) -> ThreadSetNameResponse`
@@ -191,7 +193,7 @@ attempt. API-key login completes synchronously and does not return a handle.
 
 ### AsyncThread
 
-- `run(input: RunInput, *, approval_mode=None, cwd=None, effort=None, model=None, output_schema=None, personality=None, sandbox: Sandbox | None = None, service_tier=None, source=None, summary=None, turn_service_tier=None) -> Awaitable[TurnResult]`
+- `run(input: RunInput, *, approval_mode=None, cwd=None, effort=None, model=None, output_schema=None, personality=None, sandbox: Sandbox | None = None, service_tier=None, source=None, summary=None, turn_service_tier=None, output_type=None) -> Awaitable[TurnResult]`
 - `turn(input: RunInput, *, approval_mode=None, cwd=None, effort=None, model=None, output_schema=None, personality=None, sandbox: Sandbox | None = None, service_tier=None, source=None, summary=None, turn_service_tier=None) -> Awaitable[AsyncTurnHandle]`
 - `read(*, include_turns: bool = False) -> Awaitable[ThreadReadResponse]`
 - `set_name(name: str) -> Awaitable[ThreadSetNameResponse]`
@@ -217,6 +219,53 @@ phase-less assistant message item.
 Use `turn(...)` when you need low-level turn control (`stream()`, `steer()`,
 `interrupt()`) before collecting the turn result.
 
+### Structured output
+
+On both `Thread.run()` and `AsyncThread.run()`, pass a Pydantic `BaseModel`
+subclass as `output_type`. A successful call returns a `ParsedTurnResult[Review]`
+for `output_type=Review`. It has every field of `TurnResult`, including the
+original `final_response`, plus `parsed` of type `Review`.
+
+```python
+from pydantic import BaseModel
+
+from openai_codex import OutputParseError
+
+
+class Review(BaseModel):
+    summary: str
+    issues: list[str]
+
+
+try:
+    result = await thread.run("Review the current diff.", output_type=Review)
+except OutputParseError as exc:
+    print(exc.result.id, exc.result.status, str(exc))
+else:
+    print(result.parsed.summary)
+```
+
+Use a model with a fixed set of fields and an object at the root. The SDK
+requests [strict structured output](https://platform.openai.com/docs/guides/structured-outputs#supported-schemas).
+It marks every field as required, removes defaults from the schema and forbids
+extra keys, including in nested objects. Use a nullable type such as
+`str | None` when a value can be absent. The API only supports a subset of
+JSON Schema. For example, arbitrary dictionary keys are unsupported.
+
+The schema and parser both use Python field names, even for fields with aliases.
+The SDK checks JSON syntax, including invalid numbers such as `NaN`, then runs
+Pydantic's strict JSON validation. Local validation applies model defaults for
+omitted fields and rejects extra keys.
+An interrupted turn, missing final response or invalid output raises
+`OutputParseError`. Its `result` contains the original turn. For invalid JSON
+or model values, `validation_error` contains the underlying error and may include
+response text. Turn failures and async cancellation propagate unchanged.
+The SDK never starts another turn to repair output.
+
+Omit `output_type` to keep receiving a plain `TurnResult`. You can still pass
+`output_schema` to `run()` or `turn()` to supply your own JSON Schema without
+local parsing. Passing both options raises `ValueError` before the turn starts.
+
 ### Turn options
 
 These options have the same behavior on sync and async `run(...)` and `turn(...)`:
@@ -229,7 +278,7 @@ These options have the same behavior on sync and async `run(...)` and `turn(...)
 | `source: str \| None = None`              | Labels the caller that initiated a new turn, such as `"review_ui"`. This is metadata; it does not schedule work or grant authority. Ignored when input joins an active turn.                                 |
 
 `ExternalMessage`, `turn_service_tier`, `source`, and explicit `include_turns`
-on resume/fork require Codex CLI 0.151.0 or newer. The SDK raises `CodexError`
+on resume/fork require Lemex CLI 0.151.0 or newer. The SDK raises `CodexError`
 before sending these options to an older runtime, which would otherwise ignore
 them. Published SDK releases install a matching runtime automatically; when
 using `CodexConfig.codex_bin`, choose a compatible executable. Unversioned local
@@ -254,7 +303,7 @@ Presets:
 - `Sandbox.workspace_write`: the normal default for projects with a recorded trust decision; read files and write inside the workspace and configured writable roots.
 - `Sandbox.full_access`: run without filesystem access restrictions.
 
-When `sandbox=` is omitted, Codex uses its configured default. A sandbox
+When `sandbox=` is omitted, Lemex uses its configured default. A sandbox
 passed to `run(...)` or `turn(...)` applies to that turn and subsequent turns.
 
 ## TurnHandle / AsyncTurnHandle
@@ -272,7 +321,7 @@ Other handles start when they join; use `thread.read(include_turns=True)` for ea
 Behavior notes:
 
 - `stream()` and `run()` consume only notifications for their own turn ID
-- one `Codex` instance can stream multiple active turns concurrently
+- one `Lemex` instance can stream multiple active turns concurrently
 
 ### AsyncTurnHandle
 
@@ -360,7 +409,7 @@ request followed by an external notification.
 
 ## Public Types
 
-The SDK wrappers return and accept public Codex protocol models wherever possible:
+The SDK wrappers return and accept public Lemex protocol models wherever possible:
 
 ```python
 from openai_codex.types import (

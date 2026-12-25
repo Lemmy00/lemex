@@ -2973,6 +2973,7 @@ ZDOTDIR = "{}"
             EnvironmentVariablePattern::new_case_insensitive("EXCLUDED_SETTING"),
         );
         if request_extra_permissions {
+            config.approvals_reviewer = ApprovalsReviewer::User;
             config
                 .features
                 .enable(Feature::ExecPermissionApprovals)
@@ -3314,12 +3315,22 @@ async fn brokered_shell_snapshot_fallback(mode: &'static str) -> Result<()> {
     } else {
         "brokered"
     };
+    // :workspace grants writes to temporary directories. Keep the probe writable by
+    // the harness but read-only for the shell even when Bazel runs the test under /tmp.
+    let probe_fs = if snapshot_unavailable {
+        format!(
+            r#", filesystem = {{ {} = "read" }}"#,
+            serde_json::to_string(startup_dir.path())?
+        )
+    } else {
+        String::new()
+    };
     fs::write(
         home.path().join("config.toml"),
         format!(
             r#"default_permissions = "{default_permissions}"
 features = {{ {features} }}
-permissions = {{ brokered = {{ extends = ":workspace", network = {{ enabled = {network_enabled}, allow_local_binding = true }} }} }}
+permissions = {{ brokered = {{ extends = ":workspace", network = {{ enabled = {network_enabled}, allow_local_binding = true }}{probe_fs} }} }}
 
 [shell_environment_policy.set]
 BASH_ENV = "{}"

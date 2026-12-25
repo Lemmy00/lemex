@@ -440,7 +440,7 @@ async fn build_report(
                 },
                 async {
                     run_sync_check("auth", progress.clone(), || match &auth_manager_result {
-                        Ok(_) => auth_check(config),
+                        Ok(manager) => auth_check(config, manager.is_workload_identity_selected()),
                         Err(error) => DoctorCheck::new(
                             "auth.load",
                             "auth",
@@ -975,6 +975,7 @@ fn doctor_install_context(current_exe: Option<&Path>) -> InstallContext {
         InstallContext {
             method: InstallMethod::Other,
             package_layout: None,
+            executable_stamp: None,
         }
     } else {
         InstallContext::current().clone()
@@ -1211,7 +1212,7 @@ fn config_toml_details(config: &Config, details: &mut Vec<String>) {
     }
 }
 
-fn auth_check(config: &Config) -> DoctorCheck {
+fn auth_check(config: &Config, workload_identity_authenticated: bool) -> DoctorCheck {
     let mut details = Vec::new();
     let auth_path = config.codex_home.join("auth.json");
     details.push(format!(
@@ -1281,6 +1282,17 @@ fn auth_check(config: &Config) -> DoctorCheck {
         env_var_present,
     ) {
         return check;
+    }
+
+    if workload_identity_authenticated {
+        return DoctorCheck::new(
+            "auth.credentials",
+            "auth",
+            CheckStatus::Ok,
+            "authenticated using workload identity",
+        )
+        .details(details)
+        .detail("Run lemex login status to check the current login.");
     }
 
     match load_auth_dot_json(
@@ -2570,6 +2582,9 @@ fn websocket_error_detail(err: &ApiError) -> String {
         ApiError::AccessProgramNotEnabled { .. } => {
             "handshake error: access program not enabled".to_string()
         }
+        ApiError::StrongSessionRequired { .. } => {
+            "handshake error: stronger sign-in required".to_string()
+        }
         ApiError::CyberPolicy { .. } => "handshake error: cyber policy: [redacted]".to_string(),
         ApiError::BioPolicy { .. } => "handshake error: bio policy: [redacted]".to_string(),
         ApiError::MisalignmentPolicyViolation { .. } => {
@@ -3405,11 +3420,12 @@ mod tests {
             ApiError::InvalidRequest { message: message() },
             ApiError::InvalidAudioInput {
                 message: message(),
-                per_recording: true,
+                kind: codex_protocol::error::AudioInputErrorKind::Recording,
             },
             ApiError::ModelNotFound {
                 message: message(),
                 status: Some(http::StatusCode::NOT_FOUND),
+                subreason: None,
             },
             ApiError::InvalidPrompt { message: message() },
             ApiError::ContentPolicyViolation {
@@ -3417,7 +3433,11 @@ mod tests {
                 status: None,
             },
             ApiError::AccessProgramNotEnabled { message: message() },
-            ApiError::CyberPolicy { message: message() },
+            ApiError::StrongSessionRequired { message: message() },
+            ApiError::CyberPolicy {
+                message: message(),
+                context: Box::default(),
+            },
             ApiError::BioPolicy { message: message() },
             ApiError::MisalignmentPolicyViolation {
                 message: message(),
@@ -3444,6 +3464,7 @@ mod tests {
                 "handshake error: invalid prompt: [redacted]",
                 "handshake error: content policy violation",
                 "handshake error: access program not enabled",
+                "handshake error: stronger sign-in required",
                 "handshake error: cyber policy: [redacted]",
                 "handshake error: bio policy: [redacted]",
                 "handshake error: misalignment policy violation: [redacted]",

@@ -107,6 +107,8 @@ jobs:
           node-version: "24"
       - name: Set native release version
         run: python3 scripts/npm_release.py set-version --version "$RELEASE_VERSION"
+      - name: Verify native voice advisory mitigation
+        run: python3 .github/scripts/verify_lemex_release_toolchains.py
       - uses: ./.github/actions/prepare-bazel-ci
         with:
           target: ${{ matrix.target }}

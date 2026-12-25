@@ -12,6 +12,7 @@ use crate::terminal_hyperlinks::HyperlinkParagraph;
 use crate::wrapping::RtOptions;
 use crate::wrapping::adaptive_wrap_lines;
 use crate::wrapping::word_wrap_lines;
+use ratatui::buffer::CellWidth;
 use ratatui::text::Span;
 use ratatui::widgets::Block;
 use std::cell::Cell;
@@ -125,6 +126,7 @@ impl BlockedThreadNotice<'_> {
             ReadOnlyThread::ExternalWriter => {
                 ("🔒  ", "This conversation is open in another app", "    ")
             }
+            ReadOnlyThread::Unarchived => ("", "This thread was unarchived", ""),
             ReadOnlyThread::Archived => ("", "This thread was archived", ""),
         };
         let title: Line<'static> = vec![prefix.into(), title.bold()].into();
@@ -222,9 +224,21 @@ impl ChatWidget {
     pub(crate) fn history_wrap_width(&self, width: u16) -> u16 {
         width.max(1)
     }
+    /// Leave temporary hints and clickable warnings visible.
+    pub(crate) fn link_preview_area(&self, mut row: Rect) -> Option<Rect> {
+        if let Some(warning) = self.bottom_pane.warning_notice_area()
+            && row.intersects(warning)
+        {
+            row.width = warning.x.saturating_sub(row.x).saturating_sub(1);
+        }
+        self.bottom_pane.can_preview_link().then_some(row)
+    }
+
     pub(crate) fn prepare_composer_images(
         &mut self,
         protocol: Option<crate::terminal_image::ImageProtocol>,
+        cell_size: Option<(u32, u32)>,
+        frames: &crate::tui::FrameRequester,
     ) {
         self.composer_images = protocol
             .filter(|_| {
@@ -234,20 +248,36 @@ impl ChatWidget {
             .and_then(|protocol| {
                 crate::transcript_image::composer::ComposerImages::for_terminal(
                     protocol,
+                    cell_size,
                     self.composer_images.take(),
+                    frames,
                 )
             });
     }
 
     pub(crate) fn as_renderable(&self) -> RenderableItem<'_> {
-        self.as_renderable_with_options(crate::bottom_pane::ComposerRenderOptions::default())
+        self.as_renderable_with_options(
+            crate::bottom_pane::ComposerRenderOptions::default(),
+            /*backdrop_right_inset*/ 0,
+            std::iter::empty(),
+        )
     }
 
     pub(crate) fn as_renderable_with_options<'a>(
         &'a self,
         options: crate::bottom_pane::ComposerRenderOptions<'a>,
+        backdrop_right_inset: u16,
+        live_mcp_rows: impl Iterator<Item = &'a dyn HistoryCell>,
     ) -> RenderableItem<'a> {
-        let backdrop = self.as_backdrop_renderable(options);
+        let mut backdrop = self.as_backdrop_renderable(options, live_mcp_rows);
+        if backdrop_right_inset > 0 {
+            backdrop = backdrop.inset(Insets::tlbr(
+                /*top*/ 0,
+                /*left*/ 0,
+                /*bottom*/ 0,
+                backdrop_right_inset,
+            ));
+        }
         match self.centered_dialog() {
             Some(dialog) => RenderableItem::Owned(Box::new(crate::bottom_pane::DialogOverlay {
                 backdrop,
@@ -261,9 +291,43 @@ impl ChatWidget {
         self.bottom_pane.centered_dialog()
     }
 
+    /// Terminal.app positions uncommitted IME text at the cursor even when it's
+    /// hidden. If the text wraps on the last row, the screen can scroll while
+    /// our buffer stays put. Even a status-only redraw moves the cursor, so
+    /// park it on a blank row above the footer after each draw. Compact approvals
+    /// can omit all spacers, so use trailing space after the header in that case.
+    pub(crate) fn park_approval_cursor(
+        &self,
+        frame: &mut crate::custom_terminal::Frame<'_>,
+        area: Rect,
+    ) {
+        if area.width < 3
+            || area.height < 2
+            || !self
+                .bottom_pane
+                .keymap_contexts()
+                .contains(KeymapContext::Approval)
+        {
+            return;
+        }
+        for y in (area.top()..area.bottom() - 1).rev() {
+            let last = (area.left()..area.right()).rfind(|&x| frame.buffer[(x, y)].symbol() != " ");
+            let x = match last {
+                None => area.left() + 1,
+                Some(x) if y == area.top() => x.saturating_add(frame.buffer[(x, y)].cell_width()),
+                Some(_) => continue,
+            };
+            if x < area.right() - 1 {
+                frame.hidden_cursor_position = Some((x, y).into());
+            }
+            break;
+        }
+    }
+
     fn as_backdrop_renderable<'a>(
         &'a self,
         options: crate::bottom_pane::ComposerRenderOptions<'a>,
+        live_mcp_rows: impl Iterator<Item = &'a dyn HistoryCell>,
     ) -> RenderableItem<'a> {
         if self
             .bottom_pane
@@ -279,10 +343,11 @@ impl ChatWidget {
         }
 
         let active_cell_right_reserve = 0;
-        let active_cell_renderable = match &self.transcript.active_cell {
-            Some(cell) => RenderableItem::Owned(Box::new(TranscriptAreaRenderable {
+        let mut flex = FlexRenderable::new();
+        for cell in live_mcp_rows.chain(self.transcript.active_cell.as_deref()) {
+            let row = TranscriptAreaRenderable {
                 bidi_layout: self.bidi_layout,
-                child: cell.as_ref(),
+                child: cell,
                 // The initial header becomes the first history cell, which has no leading separator.
                 top: if cell.as_any().is::<history_cell::SessionHeaderHistoryCell>() {
                     0
@@ -296,35 +361,26 @@ impl ChatWidget {
                 persistent_layout: cell.has_stable_transcript_height().then_some(
                     PersistentActiveCellLayout {
                         cache: &self.transcript.active_cell_layout,
-                        cell_identity: cell.as_ref() as *const dyn HistoryCell as *const ()
-                            as usize,
+                        cell_identity: cell as *const dyn HistoryCell as *const () as usize,
                         revision: self.transcript.active_cell_revision,
                         render_mode: self.history_render_mode(),
                     },
                 ),
-            })),
-            None => RenderableItem::Owned(Box::new(())),
-        };
-        let mut flex = FlexRenderable::new();
-        flex.push(/*flex*/ 1, active_cell_renderable);
-        for cell in self
-            .realtime_conversation
-            .pending_history_cells
-            .iter()
-            .chain(self.realtime_conversation.live_transcript_cells())
-        {
+            };
+            flex.push(/*flex*/ 1, RenderableItem::Owned(Box::new(row)));
+        }
+        for cell in self.live_auxiliary_cells() {
             flex.push(
                 /*flex*/ 1,
                 RenderableItem::Owned(Box::new(TranscriptAreaRenderable {
                     bidi_layout: self.bidi_layout,
-                    child: cell.as_ref(),
+                    child: cell,
                     top: 1,
                     right: active_cell_right_reserve,
                     persistent_layout: None,
                 })),
             );
         }
-
         flex.push(
             /*flex*/ 0,
             self.bottom_pane_renderable(options).inset(Insets::tlbr(
@@ -342,6 +398,8 @@ impl ChatWidget {
         &'a self,
         options: crate::bottom_pane::ComposerRenderOptions<'a>,
     ) -> RenderableItem<'a> {
+        {}
+        {}
         self.composer_pane_renderable(options)
     }
 
@@ -349,7 +407,10 @@ impl ChatWidget {
         &'a self,
         mut options: crate::bottom_pane::ComposerRenderOptions<'a>,
     ) -> RenderableItem<'a> {
-        if self.fork_in_progress {
+        if self.fork_in_progress
+            && (self.thread_params_mode != crate::ThreadParamsMode::Cloud
+                || self.is_read_only_view())
+        {
             RenderableItem::Owned(Box::new(
                 Paragraph::new("Forking conversation…".dim()).inset(Insets::tlbr(
                     /*top*/ 1, /*left*/ 2, /*bottom*/ 1, /*right*/ 2,
@@ -360,6 +421,16 @@ impl ChatWidget {
         {
             RenderableItem::Owned(Box::new(BlockedThreadNotice { widget: self, view }))
         } else {
+            let right_reserve = if self
+                .bottom_pane
+                .selected_index_for_active_view(crate::app::AGENTS_OVERVIEW_VIEW_ID)
+                .is_some()
+            {
+                0
+            } else {
+                0
+            };
+            options.hide_questions = !self.can_show_question_editor();
             options.rendered_selection = Some(&self.rendered_selection);
             options.image_previews = self.composer_images.as_ref();
             if self.turn_lifecycle.agent_turn_running
@@ -377,6 +448,12 @@ impl ChatWidget {
             options.textarea_right_reserve = 0;
             options.separate_status_line = options.command_popup_placement
                 != crate::bottom_pane::CommandPopupPlacement::AboveComposer;
+            {}
+            if let Some(questions) = self.bottom_pane.questions.as_ref().filter(|q| q.expanded) {
+                questions
+                    .queue_on_submit
+                    .set(self.should_queue_question_answer());
+            }
             let bottom_pane = self.bottom_pane.backdrop_with_options(options);
             let above_composer = if self.quick_dial_menu && !options.floating_shortcuts {
                 RenderableItem::Owned(Box::new(self.quick_dial_hud()))
@@ -409,19 +486,43 @@ impl ChatWidget {
         }
     }
 
+    /// Returns compact live-history lines using the current rich or raw presentation.
+    #[cfg(test)]
+    pub(crate) fn active_cell_display_hyperlink_lines(
+        &self,
+        width: u16,
+    ) -> Option<Vec<HyperlinkLine>> {
+        self.active_cell_hyperlink_lines_with(width, |cell, width| {
+            cell.display_hyperlink_lines_for_mode(width, self.history_render_mode())
+        })
+    }
+
+    pub(super) fn live_auxiliary_cells(&self) -> impl Iterator<Item = &dyn HistoryCell> {
+        let hints = self
+            .transcript
+            .getting_started
+            .iter()
+            .map(|cell| cell as &dyn HistoryCell);
+        self.realtime_conversation
+            .pending_history_cells
+            .iter()
+            .chain(self.realtime_conversation.live_transcript_cells())
+            .map(AsRef::as_ref)
+            .chain(hints)
+    }
+
     /// Combines the same live cells for compact and detailed transcript rendering.
     pub(super) fn active_cell_hyperlink_lines_with(
         &self,
         width: u16,
         render_cell: impl Fn(&dyn HistoryCell, u16) -> Vec<HyperlinkLine>,
     ) -> Option<Vec<HyperlinkLine>> {
-        let cells = self.transcript.active_cell.as_deref().into_iter().chain(
-            self.realtime_conversation
-                .pending_history_cells
-                .iter()
-                .chain(self.realtime_conversation.live_transcript_cells())
-                .map(AsRef::as_ref),
-        );
+        let cells = self
+            .transcript
+            .active_cell
+            .as_deref()
+            .into_iter()
+            .chain(self.live_auxiliary_cells());
         let mut lines = Vec::new();
         for cell in cells {
             let cell_lines = render_cell(cell, width);

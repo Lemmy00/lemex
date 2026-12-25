@@ -22,10 +22,9 @@
 //! independently (`agent_turn_running` and `mcp_startup_status`) and synchronized via
 //! `update_task_running_state`.
 //!
-//! For preamble-capable models, assistant output may include commentary before
-//! the final answer. During streaming we hide the status row to avoid duplicate
-//! progress indicators; once commentary completes and stream queues drain, we
-//! re-show it so users still see turn-in-progress state between output bursts.
+//! The running turn owns the status row throughout live assistant text, including
+//! the final answer. Message boundaries and stream pacing do not signal completion.
+//! Proposed plans still temporarily replace the row and use the footer for Esc.
 //!
 //! Slash-command parsing lives in the bottom-pane composer, but slash-command acceptance lives
 //! here. That split lets the composer stage a recall entry before clearing input while this module
@@ -44,7 +43,6 @@ use std::time::Instant;
 use crate::app::app_server_requests::ResolvedAppServerRequest;
 use crate::app_command::AppCommand;
 use crate::app_event::HistoryLookupResponse;
-use crate::app_server_approval_conversions::file_update_changes_to_display;
 use crate::approval_events::ApplyPatchApprovalRequestEvent;
 use crate::approval_events::ExecApprovalRequestEvent;
 use crate::backend_id::BackendId;
@@ -53,7 +51,7 @@ use crate::bottom_pane::StatusLineSetupView;
 use crate::bottom_pane::StatusSurfacePreviewData;
 use crate::bottom_pane::StatusSurfacePreviewItem;
 use crate::bottom_pane::TerminalTitleItem;
-use crate::diff_model::FileChange;
+use crate::bottom_pane::UserInputRequest;
 use crate::git_action_directives::parse_assistant_markdown;
 use crate::legacy_core::config::Config;
 use crate::legacy_core::config::PermissionProfileSnapshot;
@@ -66,7 +64,7 @@ use crate::session_state::SessionNetworkProxyRuntime;
 use crate::session_state::ThreadSessionState;
 use crate::status::RateLimitWindowDisplay;
 use crate::status::StatusAccountDisplay;
-use crate::status::StatusHistoryHandle;
+use crate::status::StatusReport;
 use crate::status::format_directory_display;
 use crate::status::format_tokens_compact;
 use crate::status::rate_limit_snapshot_display_for_limit;
@@ -78,6 +76,7 @@ use crate::text_formatting::proper_join;
 use crate::token_usage::TokenUsage;
 use crate::token_usage::TokenUsageInfo;
 use crate::version::CODEX_CLI_VERSION;
+use codex_app_server_client::TypedRequestError;
 use codex_app_server_protocol::AppSummary;
 use codex_app_server_protocol::CodexErrorInfo as AppServerCodexErrorInfo;
 use codex_app_server_protocol::CollabAgentTool;
@@ -87,6 +86,7 @@ use codex_app_server_protocol::CommandExecutionSource as ExecCommandSource;
 use codex_app_server_protocol::CreditsSnapshot;
 use codex_app_server_protocol::ErrorNotification;
 use codex_app_server_protocol::FileChangeRequestApprovalParams;
+use codex_app_server_protocol::FileUpdateChange;
 use codex_app_server_protocol::GuardianApprovalReviewAction;
 use codex_app_server_protocol::ItemCompletedNotification;
 use codex_app_server_protocol::ItemStartedNotification;
@@ -106,7 +106,6 @@ use codex_app_server_protocol::ThreadGoalStatus as AppThreadGoalStatus;
 use codex_app_server_protocol::ThreadItemPayload;
 use codex_app_server_protocol::ThreadSettingsUpdatedNotification;
 use codex_app_server_protocol::ThreadTokenUsage;
-use codex_app_server_protocol::ToolRequestUserInputParams;
 use codex_app_server_protocol::Turn;
 use codex_app_server_protocol::TurnCompletedNotification;
 use codex_app_server_protocol::TurnPlanStepStatus;
@@ -144,7 +143,6 @@ use codex_protocol::items::AgentMessageItem;
 use codex_protocol::models::MessagePhase;
 use codex_protocol::plan_tool::PlanItemArg as UpdatePlanItemArg;
 use codex_protocol::plan_tool::StepStatus as UpdatePlanItemStatus;
-use codex_protocol::request_permissions::RequestPermissionsEvent;
 use codex_protocol::user_input::ByteRange;
 use codex_protocol::user_input::TextElement;
 use codex_utils_absolute_path::AbsolutePathBuf;
@@ -188,6 +186,7 @@ use crate::app_event::AppEvent;
 use crate::app_event::ExitMode;
 use crate::app_event::PermissionProfileSelection;
 use crate::app_event::RateLimitRefreshOrigin;
+use crate::app_event::RateLimitSource;
 use crate::app_event_sender::AppEventSender;
 use crate::auto_review_denials;
 use crate::auto_review_denials::RecentAutoReviewDenials;
@@ -217,19 +216,18 @@ use crate::bottom_pane::SelectionItem;
 use crate::bottom_pane::SelectionViewParams;
 use crate::bottom_pane::custom_prompt_view::CustomPromptView;
 use crate::bottom_pane::popup_consts::standard_popup_hint_line;
-use crate::clipboard_paste::paste_image_to_temp_png;
 use crate::collaboration_modes;
-use crate::diff_render::display_path_for;
+use crate::diff_render::compact_change_label;
 use crate::exec_cell::ExecCell;
 use crate::exec_cell::new_active_exec_command;
 use crate::exec_command::split_command_string;
 use crate::exec_command::strip_bash_lc_and_escape;
 use crate::history_cell;
+use crate::history_cell::ActiveMcpCalls;
 use crate::history_cell::HistoryCell;
 use crate::history_cell::HistoryRenderMode;
 use crate::history_cell::HookCell;
 use crate::history_cell::McpInvocation;
-use crate::history_cell::McpToolCallCell;
 use crate::history_cell::PlainHistoryCell;
 use crate::history_cell::WebSearchCell;
 use crate::key_hint;
@@ -252,6 +250,7 @@ use crate::text_formatting::truncate_text;
 use crate::tui::FrameRequester;
 mod activity_groups;
 mod activity_presentation;
+mod cloud_plugins;
 mod command_lifecycle;
 mod config_panel;
 mod connector_mentions;
@@ -300,6 +299,7 @@ mod session_header;
 use self::session_header::SessionHeader;
 mod clipboard;
 pub(crate) use clipboard::ClipboardPasteContext;
+pub(crate) use clipboard::StatusCopyFeedback;
 mod copy_picker;
 mod hook_lifecycle;
 mod hooks;
@@ -315,6 +315,7 @@ use self::skills::find_skill_mentions_with_tool_mentions;
 use self::skills::is_app_mentionable;
 mod plugin_catalog;
 mod plugins;
+pub(crate) use self::plugins::PluginChoice;
 use self::plugins::PluginInstallAuthFlowState;
 use self::plugins::PluginListFetchState;
 use self::plugins::PluginsCacheState;
@@ -327,7 +328,7 @@ mod model_popups;
 mod notifications;
 pub(crate) mod quick_dials;
 mod session_model_selection;
-use self::notifications::Notification;
+pub(crate) use self::notifications::Notification;
 pub(crate) use self::session_model_selection::AstraModelPickerAction;
 mod permission_discovery;
 mod permission_popups;
@@ -337,13 +338,13 @@ pub(crate) use self::permissions_menu::auto_review_available;
 pub(crate) use self::permissions_menu::cyber_model_approval_reviewer;
 mod backend_banners;
 mod compaction;
+
 mod luna_reserve_model;
 mod luna_reserve_return;
 mod security_setup;
 pub(crate) use backend_banners::AutomaticModelSwitchReason;
 mod protocol;
 pub(crate) use protocol::final_agent_message;
-pub(crate) use protocol::needs_agent_message;
 mod protocol_requests;
 mod rate_limits;
 mod usage_notice;
@@ -378,6 +379,7 @@ mod read_only;
 mod rendering;
 pub(crate) use read_only::ReadOnlyThread;
 mod replay;
+pub(crate) use replay::CloudReplayCorrections;
 mod review;
 mod review_popups;
 use self::review::ReviewState;
@@ -396,6 +398,7 @@ use self::status_state::TerminalTitleStatusKind;
 mod status_controls;
 mod status_surface_commands;
 mod status_surfaces;
+mod status_view;
 mod statusline_reader;
 pub(crate) use statusline_reader::StatuslineReadEvent;
 
@@ -416,8 +419,10 @@ mod turn_lifecycle;
 mod turn_runtime;
 use self::turn_lifecycle::SteerHint;
 use self::turn_lifecycle::TurnLifecycleState;
+pub(crate) use turn_runtime::is_bio_policy_error;
 mod user_messages;
 mod working_directory;
+pub(crate) use self::user_messages::MentionProjection;
 use self::user_messages::MessageDelivery;
 use self::user_messages::PendingSteer;
 #[cfg(test)]
@@ -436,15 +441,19 @@ use self::user_messages::UserMessageHistoryRecord;
 use self::user_messages::UserMessageSource;
 use self::user_messages::app_server_text_elements;
 pub(crate) use self::user_messages::create_initial_user_message;
+#[cfg(test)]
 pub(crate) use self::user_messages::mention_bindings_from_user_inputs;
 use self::user_messages::merge_user_messages;
 use self::user_messages::merge_user_messages_with_history_record;
+pub(crate) use self::user_messages::recalled_mentions;
 #[cfg(test)]
 use self::user_messages::remap_placeholders_for_message;
 use self::user_messages::user_message_display_for_history;
 use self::user_messages::user_message_for_restore;
 use self::user_messages::user_message_preview_text;
+pub(crate) use working_directory::background_terminal_message;
 mod warnings;
+
 use self::warnings::WarningDisplayState;
 pub(crate) use crate::branch_summary::StatusLineGitSummary;
 use crate::streaming::chunking::AdaptiveChunkingPolicy;
@@ -515,6 +524,20 @@ pub(crate) enum ExternalEditorState {
     Active,
 }
 
+pub(crate) type CloudIdleCheck = (
+    BackendId,
+    ThreadId,
+    String,
+    std::io::Result<tokio::sync::oneshot::Sender<()>>,
+);
+
+pub(crate) enum PendingCloudStatus {
+    AwaitingTurn,
+    /// An automatic history read failed. A manual reopen may need to check for a missed completion.
+    RecoveryFailed,
+    CheckingIdle(String, tokio_util::task::AbortOnDropHandle<CloudIdleCheck>),
+}
+
 /// Maintains the per-session UI state and interaction state machines for the chat screen.
 ///
 /// `ChatWidget` owns the state derived from the protocol event stream (history cells, streaming
@@ -529,13 +552,16 @@ pub(crate) enum ExternalEditorState {
 /// active work, arming the double-press quit shortcut, and requesting shutdown-first exit.
 pub(crate) struct ChatWidget {
     pub(crate) bidi_layout: bool,
+    pub(crate) model_welcome: Option<crate::app::ModelWelcome>,
     pub(crate) empty_state_animation:
         std::cell::RefCell<crate::empty_state_animation::EmptyStateAnimation>,
+    /// Saved thread preference. The selected model can require or temporarily pause Daybreak.
     pub(crate) daybreak_enabled: bool,
     app_event_tx: AppEventSender,
     codex_op_target: CodexOpTarget,
     bottom_pane: BottomPane,
     transcript: TranscriptState,
+    pub(crate) needs_config_rebuild: bool,
     config: Config,
     pub(crate) local_settings: crate::local_settings::LocalSettings,
     pub(crate) config_panel_tui: codex_config::types::Tui,
@@ -549,11 +575,15 @@ pub(crate) struct ChatWidget {
     current_collaboration_mode: CollaborationMode,
     /// The currently active collaboration mask, if any.
     active_collaboration_mask: Option<CollaborationModeMask>,
+    /// Chat-local return choices for the independent Plan and Default effort selectors.
+    effort_before_persistent: HashMap<ModeKind, ReasoningEffortConfig>,
     has_chatgpt_account: bool,
     pub(crate) requires_openai_auth: bool,
     has_codex_backend_auth: bool,
     model_catalog: Arc<ModelCatalog>,
     model_popup_request_id: Option<uuid::Uuid>,
+    /// The inherited or invalidated catalog needs a forwarding check before starting a turn.
+    pub(crate) daybreak_refresh_pending: bool,
     /// Cloud settings accepted for future turns. Serving model metadata comes from the session.
     pub(crate) cloud_picker_selection:
         Option<crate::app_server_session::user_message_submission::CloudModelSelection>,
@@ -575,6 +605,8 @@ pub(crate) struct ChatWidget {
     pub(crate) remote_connection: Option<RemoteConnectionStatus>,
     pub(crate) app_server_path_convention: Option<PathConvention>,
     pub(crate) statusline_feature_enabled: bool,
+    /// The startup choice stays fixed, but the active server can forbid provider reads.
+    pub(crate) statusline_blocked_by_policy: bool,
     statusline_read: Option<statusline_reader::ActiveStatuslineRead>,
     pub(crate) statusline_disconnected: bool,
     /// Remote app servers cannot read image paths on the TUI host.
@@ -589,11 +621,13 @@ pub(crate) struct ChatWidget {
     pub(crate) windows_sandbox_elevated_setup_complete: bool,
     token_info: Option<TokenUsageInfo>,
     token_usage_pending: bool,
-    // Status and polling use account usage reads; response streams may identify meters differently.
+    // ChatGPT limits are shared across chats. Gateway spend belongs to this widget's thread.
     rate_limit_snapshots_by_limit_id: BTreeMap<String, RateLimitSnapshotDisplay>,
+    pub(crate) provider_usage_unavailable_for: Option<ThreadId>,
     inherited_quota_provider: Option<String>,
-    refreshing_status_outputs: Vec<(u64, StatusHistoryHandle)>,
-    next_status_refresh_request_id: u64,
+    // Only the visible status view owns a report; completed reads may update its cache.
+    active_status: std::sync::Weak<StatusReport>,
+    pending_status_quota: HashMap<uuid::Uuid, std::sync::Weak<StatusReport>>,
     pub(crate) account_plan: Option<PlanType>,
     quota_plan: Option<PlanType>,
     plan_type: Option<PlanType>,
@@ -607,6 +641,7 @@ pub(crate) struct ChatWidget {
     security_setup_presented: bool,
     security_setup_identity: Option<crate::security_setup::Identity>,
     security_setup_dismissed: bool,
+
     automatic_model_switch_state: backend_banners::AutomaticModelSwitchState,
     backend_banner_notice_model: Option<String>,
     // Remember the account's Reserve entry notice across chats and transient banner refreshes.
@@ -624,11 +659,12 @@ pub(crate) struct ChatWidget {
     pending_stream_consolidations: usize,
     /// Copy feedback is discarded with its originating conversation.
     pending_clipboard: Option<clipboard::PendingCopy>,
+    pending_image_paste: Option<clipboard::PendingImagePaste>,
     /// Legacy terminals report auto-repeat as new presses; suppress the burst after a slow paste.
     suppress_image_paste_until: Instant,
     copy_last_response_binding: Vec<KeyBinding>,
     running_commands: HashMap<String, RunningCommand>,
-    collab_agent_metadata: HashMap<ThreadId, AgentMetadata>,
+    pub(crate) collab_agent_metadata: Arc<HashMap<ThreadId, AgentMetadata>>,
     pending_collab_spawn_requests: HashMap<String, multi_agents::SpawnRequestSummary>,
     suppressed_exec_calls: HashSet<String>,
     skills_all: Vec<SkillMetadata>,
@@ -637,6 +673,8 @@ pub(crate) struct ChatWidget {
     unified_exec_wait_streak: Option<UnifiedExecWaitStreak>,
     turn_lifecycle: TurnLifecycleState,
     safety_recourse: Option<safety_recourse::PendingRecourse>,
+    /// A verified fork's follow-up must be submitted directly, before ordinary queued input.
+    pub(crate) pending_safety_rewrite: Option<(ThreadId, String)>,
     realtime_conversation: RealtimeConversationUiState,
     realtime_conversation_available_for_thread: bool,
     safety_buffering: SafetyBufferingState,
@@ -651,8 +689,13 @@ pub(crate) struct ChatWidget {
     mcp_startup_last_diagnostics: HashMap<(String, Option<String>), McpStartupStatus>,
     connectors: ConnectorsState,
     ide_context: IdeContextState,
+    /// Plugin requests share the account boundary across thread binding and cwd changes.
+    pub(crate) plugin_account_generation: ConnectorScopeGeneration,
+    /// Overlapping catalog requests from other resident editors have independent lifetimes.
+    pub(crate) pending_plugin_mentions_refresh: Option<uuid::Uuid>,
     plugins_cache: PluginsCacheState,
     plugins_fetch_state: PluginListFetchState,
+    pending_plugin_choices: Vec<std::sync::Weak<PluginChoice>>,
     plugin_remote_sections_loading: bool,
     plugin_remote_sections_loaded: bool,
     plugin_remote_section_errors: Vec<crate::app_event::PluginRemoteSectionError>,
@@ -673,13 +716,19 @@ pub(crate) struct ChatWidget {
     // Active hook runs render in a dedicated live cell so they can run alongside tools.
     active_hook_cell: Option<HookCell>,
     thread_id: Option<ThreadId>,
+    /// Selected Cloud thread before its first session arrives. Keep the configured ID
+    /// empty so startup and queued input continue to wait for server settings.
+    pending_cloud_thread: Option<ThreadId>,
+    pub(crate) cloud_task_login: std::sync::Weak<()>,
     thread_name: Option<String>,
     thread_rename_block_message: Option<String>,
     active_side_conversation: bool,
+
     blocks_direct_input: bool,
     read_only_thread: Option<ReadOnlyThread>,
-    read_only_history: bool,
+    pub(crate) read_only_history: bool,
     thread_settings_confirmed: bool,
+    pub(crate) confirmed_permissions: Option<Arc<crate::session_state::ConfirmedPermissions>>,
     provider_error: Option<codex_app_server_protocol::ModelProviderError>,
     /// Covers both queued and executing forks so repeated shortcuts cannot queue another one.
     pub(crate) fork_in_progress: bool,
@@ -703,10 +752,17 @@ pub(crate) struct ChatWidget {
     input_queue: InputQueueState,
     /// Hold this conversation's queued input until its reply stream is usable.
     pub(crate) thread_stream_disconnected: bool,
+    /// A turn-less Cloud status awaiting lifecycle evidence for this widget.
+    pub(crate) pending_cloud_status: Option<PendingCloudStatus>,
+    /// Intercepted live completion ID and its preview once history has been reconciled.
+    pub(crate) intercepted_cloud_completion: Option<(String, Option<String>)>,
     safety_buffering_prompt: Option<UserMessage>,
     safety_buffering_source: UserMessageSource,
     /// Main chat-surface bindings resolved from `tui.keymap.chat`.
     chat_keymap: ChatKeymap,
+    /// Whether a second host is listening, independent of whether the current draft can switch.
+    pub(crate) has_alternate_backend: bool,
+    pub(crate) has_local_app_server: bool,
     new_backend_label: Option<String>,
     cloud_environment_name: Option<String>,
     /// Whether the preset submenu owns the next key.
@@ -734,7 +790,7 @@ pub(crate) struct ChatWidget {
     // Working directory of the displayed session.
     current_cwd: PathUri,
     current_workspace_roots: Vec<PathUri>,
-    primary_environment_cwd: Option<crate::session_state::EnvironmentCwd>,
+    default_environment_cwd: Option<crate::session_state::EnvironmentCwd>,
     // App-server-backed command runner for status-line workspace metadata lookups.
     workspace_command_runner: Option<WorkspaceCommandRunner>,
     // Instruction source files loaded for the current session, supplied by app-server.
@@ -775,10 +831,12 @@ pub(crate) struct ChatWidget {
     status_line_branch_lookup_complete: bool,
     // Cached PR and branch-change summary for the active status-line cwd.
     status_line_git_summary: Option<StatusLineGitSummary>,
-    // CWD used to resolve the cached Git summary; change resets summary state.
-    status_line_git_summary_cwd: Option<PathBuf>,
-    // True while an async Git summary lookup is in flight.
-    status_line_git_summary_pending: bool,
+    status_line_git_summary_context: Option<(
+        PathBuf,
+        Option<ThreadId>,
+        crate::branch_summary::PullRequestLookup,
+    )>,
+    status_line_git_summary_pending: Option<tokio_util::task::AbortOnDropHandle<()>>,
     // True once we've attempted a Git summary lookup for the current CWD.
     status_line_git_summary_lookup_complete: bool,
     // Cached workspace notification headline for the status line.
@@ -919,24 +977,10 @@ fn patch_approval_request_from_params(
     ApplyPatchApprovalRequestEvent {
         call_id: params.item_id,
         turn_id: params.turn_id,
-        changes: HashMap::new(),
+        changes: Vec::new(),
         reason: params.reason,
         grant_root: params.grant_root,
     }
-}
-
-fn request_permissions_from_params(
-    params: codex_app_server_protocol::PermissionsRequestApprovalParams,
-) -> std::io::Result<RequestPermissionsEvent> {
-    Ok(RequestPermissionsEvent {
-        turn_id: params.turn_id,
-        call_id: params.item_id,
-        environment_id: params.environment_id,
-        started_at_ms: params.started_at_ms,
-        reason: params.reason,
-        permissions: params.permissions.try_into()?,
-        cwd: Some(params.cwd),
-    })
 }
 
 fn token_usage_info_from_app_server(token_usage: ThreadTokenUsage) -> TokenUsageInfo {
@@ -960,13 +1004,13 @@ impl ChatWidget {
         agent_nickname: Option<String>,
         agent_role: Option<String>,
     ) {
-        self.collab_agent_metadata.insert(
-            thread_id,
-            AgentMetadata {
-                agent_nickname,
-                agent_role,
-            },
-        );
+        let metadata = AgentMetadata {
+            agent_nickname,
+            agent_role,
+        };
+        if self.collab_agent_metadata.get(&thread_id) != Some(&metadata) {
+            Arc::make_mut(&mut self.collab_agent_metadata).insert(thread_id, metadata);
+        }
     }
 
     /// Returns the cached metadata for a thread, defaulting to empty if none has been registered.
@@ -983,17 +1027,22 @@ impl ChatWidget {
         }
     }
 
-    pub(crate) fn open_feedback(&mut self, mode: crate::ThreadParamsMode) {
+    pub(crate) fn open_feedback(
+        &mut self,
+        mode: crate::ThreadParamsMode,
+        share: Option<crate::app_event::FeedbackShareTarget>,
+    ) {
         use crate::ThreadParamsMode;
         let unavailable = match mode {
-            ThreadParamsMode::Cloud => "Feedback is unavailable in Cloud threads.",
-            ThreadParamsMode::Remote if !self.config.feedback_enabled => {
+            ThreadParamsMode::Remote | ThreadParamsMode::Cloud if !self.config.feedback_enabled => {
                 "Feedback uploads are disabled, and saving a ZIP requires a local app server."
             }
+            ThreadParamsMode::Cloud if self.thread_id.is_none() => {
+                "Open a Cloud thread to send feedback."
+            }
             _ => {
-                return self.show_selection_view(crate::bottom_pane::feedback_selection_params(
-                    self.app_event_tx.clone(),
-                ));
+                return self
+                    .show_selection_view(crate::bottom_pane::feedback_selection_params(share));
             }
         };
         self.add_info_message(unavailable.to_string(), /*hint*/ None);
@@ -1002,15 +1051,16 @@ impl ChatWidget {
     pub(crate) fn open_feedback_note(
         &mut self,
         category: crate::app_event::FeedbackCategory,
-        include_logs: bool,
+        consent: crate::app_event::FeedbackConsent,
+        _share: Option<crate::app_event::FeedbackShareTarget>,
         _feedback_audience: crate::bottom_pane::FeedbackAudience,
         can_save: bool,
     ) {
-        let view = crate::bottom_pane::FeedbackNoteView::new(
+        let mut view = crate::bottom_pane::FeedbackNoteView::new(
             category,
             self.turn_lifecycle.last_turn_id.clone(),
             self.app_event_tx.clone(),
-            include_logs,
+            consent,
             None,
             can_save,
         );
@@ -1034,6 +1084,7 @@ impl ChatWidget {
         let request_thread_id = match request {
             ResolvedAppServerRequest::ExecApproval { thread_id, .. }
             | ResolvedAppServerRequest::FileChangeApproval { thread_id, .. }
+            | ResolvedAppServerRequest::AppSignIn { thread_id, .. }
             | ResolvedAppServerRequest::PermissionsApproval { thread_id, .. } => {
                 Some(thread_id.as_str())
             }
@@ -1056,9 +1107,26 @@ impl ChatWidget {
 
     pub(crate) fn open_feedback_consent(
         &mut self,
+        share: Option<crate::app_event::FeedbackShareTarget>,
         category: crate::app_event::FeedbackCategory,
-        can_save: bool,
+        mode: crate::ThreadParamsMode,
     ) {
+        if mode == crate::ThreadParamsMode::Cloud {
+            if let Some(id) = self.thread_id
+                && self.config.feedback_enabled
+            {
+                let view = crate::bottom_pane::CloudFeedbackConsentView::new(
+                    category,
+                    id,
+                    self.app_event_tx.clone(),
+                    self.bottom_pane.list_keymap(),
+                );
+                self.show_bottom_pane_view(Box::new(view));
+            } else {
+                self.open_feedback(mode, /*share*/ None);
+            }
+            return;
+        }
         let snapshot = self.feedback.snapshot(self.thread_id);
         #[cfg(target_os = "windows")]
         let include_windows_sandbox_log =
@@ -1069,13 +1137,13 @@ impl ChatWidget {
         #[cfg(not(target_os = "windows"))]
         let include_windows_sandbox_log = false;
         let params = crate::bottom_pane::feedback_consent_params(
-            self.app_event_tx.clone(),
+            share,
             category,
             self.current_rollout_path.clone(),
             self.thread_id
                 .map(|thread_id| format!("auto-review-rollout-{thread_id}.jsonl")),
             include_windows_sandbox_log,
-            can_save,
+            mode == crate::ThreadParamsMode::Embedded,
             snapshot.feedback_diagnostics(),
         );
         self.bottom_pane.show_selection_view(params);
@@ -1144,6 +1212,7 @@ impl ChatWidget {
 
     fn sync_context_window_visibility(&mut self) {
         let hidden = self.read_only_history || self.token_usage_pending;
+        let hidden = hidden || false;
         self.bottom_pane.set_context_window_hidden(hidden);
     }
 
@@ -1207,6 +1276,10 @@ impl ChatWidget {
         self.schedule_hook_timer_if_needed();
         self.tick_rate_limit_recovery_prompt(Instant::now());
         self.bottom_pane.pre_draw_tick();
+        // A settings save can close its picker between keypresses.
+        if self.input_queue.wait_for_picker && !self.has_active_modal() {
+            self.maybe_send_next_queued_input();
+        }
         self.flush_realtime_transcript_history();
         self.refresh_realtime_microphone_level();
         self.refresh_goal_status_indicator_for_time_tick();
@@ -1244,6 +1317,7 @@ impl ChatWidget {
             cell.as_any()
                 .downcast_ref::<ExecCell>()
                 .is_some_and(|cell| !cell.is_active())
+                || (cell.as_any().is::<ActiveMcpCalls>() && !cell.is_pending_tool())
                 || cell
                     .as_any()
                     .downcast_ref::<history_cell::ComputerActivityCell>()
@@ -1268,7 +1342,16 @@ impl ChatWidget {
         if let Some(active) = self.take_history_insertion_prefix(cell.as_ref()) {
             self.app_event_tx.send(AppEvent::InsertHistoryCell(active));
         }
-        self.app_event_tx.send(AppEvent::InsertHistoryCell(cell));
+        let event = match &self.transcript.recovery_order {
+            Some(order) if order.position(cell.as_ref()).is_some() => {
+                AppEvent::InsertRecoveredHistoryCell {
+                    cell,
+                    order: Arc::clone(order),
+                }
+            }
+            _ => AppEvent::InsertHistoryCell(cell),
+        };
+        self.app_event_tx.send(event);
     }
 
     fn take_history_insertion_prefix(
@@ -1291,9 +1374,11 @@ impl ChatWidget {
             .map(|width| self.history_wrap_width(width))
             .unwrap_or(u16::MAX);
 
-        if !cell
-            .display_lines_for_mode(history_width, self.history_render_mode())
-            .is_empty()
+        // Patches always have a header. Checking visibility by rendering would build the full diff.
+        if cell.as_any().is::<history_cell::PatchHistoryCell>()
+            || !cell
+                .display_lines_for_mode(history_width, self.history_render_mode())
+                .is_empty()
         {
             // Only break exec grouping if the cell renders visible lines.
             if !self.has_active_stream_tail() {
@@ -1334,6 +1419,15 @@ impl ChatWidget {
         self.request_redraw();
     }
 
+    fn remember_optimistic_user_message(&mut self, client_id: String) {
+        if self.transcript.replayed_cloud_text.is_some() {
+            self.transcript
+                .optimistic_cloud_prompts
+                .insert(client_id.clone());
+        }
+        self.last_rendered_user_message_client_id = Some(client_id);
+    }
+
     fn on_committed_user_message(
         &mut self,
         items: &[UserInput],
@@ -1353,18 +1447,23 @@ impl ChatWidget {
             self.on_committed_user_message(&projected, client_id, from_replay, turn_id);
             return;
         }
+        let cloud_items = self.mention_projection().annotate(items);
+        let items = cloud_items.as_deref().unwrap_or(items);
         let display = Self::user_message_display_from_inputs(items);
         if from_replay {
             if self.review.is_review_mode {
                 return;
             }
+            let (mention_bindings, text_elements) = recalled_mentions(items);
             self.bottom_pane
                 .record_replayed_user_message_history(HistoryEntry {
-                    text: display.message.clone(),
-                    text_elements: display.text_elements.clone(),
+                    text: display
+                        .editable_reply_text()
+                        .unwrap_or_else(|| display.message.clone()),
+                    text_elements,
                     local_image_paths: display.local_images.clone(),
                     remote_image_urls: display.remote_image_urls.clone(),
-                    mention_bindings: mention_bindings_from_user_inputs(items, &display.message),
+                    mention_bindings,
                     pending_pastes: Vec::new(),
                 });
             self.on_user_message_display(display);
@@ -1374,6 +1473,8 @@ impl ChatWidget {
         // Servers may omit media from receipts, so prefer the submission identity.
         let already_rendered = client_id.is_some()
             && self.last_rendered_user_message_client_id.as_deref() == client_id;
+        let scope_to_turn = self.thread_params_mode == crate::ThreadParamsMode::Cloud
+            && self.input_queue.has_unconfirmed_messages();
         let steers = &mut self.input_queue.pending_steers;
         let matching = match client_id {
             Some(id) => steers.iter().enumerate().position(|(index, pending)| {
@@ -1381,11 +1482,21 @@ impl ChatWidget {
                     && (pending.admitted_turn_id.is_some() || (index == 0 && !already_rendered))
             }),
             // Older app servers do not echo submission IDs.
+            None if scope_to_turn => {
+                let key = Self::pending_steer_compare_key_from_items(items);
+                let index = steers
+                    .iter()
+                    .position(|s| s.admitted_turn_id.as_deref() == Some(turn_id));
+                index.filter(|&i| !steers[i].needs_confirmation && steers[i].compare_key == key)
+            }
             None => steers.front().and_then(|pending| {
                 (pending.compare_key == Self::pending_steer_compare_key_from_items(items))
                     .then_some(0)
             }),
         };
+        let already_rendered = client_id
+            .is_some_and(|id| self.transcript.optimistic_cloud_prompts.remove(id))
+            || already_rendered;
         if let Some(pending) = matching.and_then(|index| steers.remove(index)) {
             if steers.is_empty()
                 && self.turn_lifecycle.steer_hint == SteerHint::Pending
@@ -1408,11 +1519,20 @@ impl ChatWidget {
                 self.last_rendered_user_message_display = Some(display);
                 self.last_rendered_user_message_client_id = Some(pending.client_id);
             }
+            if pending.needs_confirmation {
+                self.maybe_send_next_queued_input();
+            }
         } else if !already_rendered
             && !self.review.is_review_mode
             && self.last_rendered_user_message_display.as_ref() != Some(&display)
         {
-            self.on_user_message_display(display);
+            if self.transcript.recovering_cloud_prompt {
+                self.on_committed_user_message(
+                    items, client_id, /*from_replay*/ true, turn_id,
+                );
+            } else {
+                self.on_user_message_display(display);
+            }
         }
         if let Some(client_id) = client_id
             && self
@@ -1427,9 +1547,10 @@ impl ChatWidget {
     }
 
     fn on_user_message_display(&mut self, display: UserMessageDisplay) {
-        self.transcript.last_status_copy_targets = None;
         self.last_rendered_user_message_display = Some(display.clone());
         self.last_rendered_user_message_client_id = None;
+        let cloud = self.transcript.replayed_cloud_text.is_some();
+        let cloud_prompt_id = self.transcript.cloud_prompt_id.take().filter(|_| cloud);
         if !display.message.trim().is_empty()
             || !display.text_elements.is_empty()
             || !display.local_images.is_empty()
@@ -1442,7 +1563,8 @@ impl ChatWidget {
                     display.local_images,
                     display.remote_image_urls,
                 )
-                .with_async_replies(display.replies, self.config.cwd.as_path()),
+                .with_async_replies(display.replies, self.config.cwd.as_path())
+                .with_cloud_prompt_id(cloud_prompt_id),
             );
         }
     }
@@ -1468,6 +1590,10 @@ impl ChatWidget {
         self.bottom_pane.show_shutdown_in_progress();
     }
 
+    pub(crate) fn frame_requester(&self) -> FrameRequester {
+        self.frame_requester.clone()
+    }
+
     pub(crate) fn request_redraw(&self) {
         self.frame_requester.schedule_frame();
     }
@@ -1482,8 +1608,6 @@ impl ChatWidget {
             // Insert finalized cell into history and keep grouping consistent.
             if let Some(exec) = cell.as_any_mut().downcast_mut::<ExecCell>() {
                 exec.mark_failed();
-            } else if let Some(tool) = cell.as_any_mut().downcast_mut::<McpToolCallCell>() {
-                tool.mark_failed();
             } else if let Some(computer) = cell
                 .as_any_mut()
                 .downcast_mut::<history_cell::ComputerActivityCell>()
@@ -1587,6 +1711,21 @@ impl ChatWidget {
         }
     }
 
+    /// A command run alongside a turn must not commit the live tool or answer.
+    pub(crate) fn add_command_feedback(&mut self, result: Result<String, String>) {
+        let cell = match result {
+            Ok(message) => history_cell::new_info_event(message, /*hint*/ None),
+            Err(message) => history_cell::new_error_event(message),
+        };
+        if self.is_user_turn_pending_or_running() {
+            self.app_event_tx
+                .send(AppEvent::InsertHistoryCell(Box::new(cell)));
+        } else {
+            self.add_to_history(cell);
+        }
+        self.request_redraw();
+    }
+
     pub(crate) fn add_info_message(&mut self, message: String, hint: Option<String>) {
         self.add_to_history(history_cell::new_info_event(message, hint));
         self.request_redraw();
@@ -1663,6 +1802,10 @@ impl ChatWidget {
         self.transcript.active_cell = None;
         self.bump_active_cell_revision();
         self.request_redraw();
+    }
+
+    pub(crate) fn on_mcp_server_names(&mut self, id: uuid::Uuid, names: Option<Vec<String>>) {
+        self.bottom_pane.on_mcp_server_names(id, names);
     }
 
     /// Forward file-search results to the bottom pane.
@@ -1818,16 +1961,16 @@ impl ChatWidget {
         self.bottom_pane.insert_str(text);
     }
 
-    pub(crate) fn set_remote_image_urls(&mut self, remote_image_urls: Vec<String>) {
+    pub(crate) fn set_remote_image_urls(&mut self, remote_image_urls: Vec<Arc<str>>) {
         self.bottom_pane.set_remote_image_urls(remote_image_urls);
     }
 
-    fn take_remote_image_urls(&mut self) -> Vec<String> {
+    fn take_remote_image_urls(&mut self) -> Vec<Arc<str>> {
         self.bottom_pane.take_remote_image_urls()
     }
 
     #[cfg(test)]
-    pub(crate) fn remote_image_urls(&self) -> Vec<String> {
+    pub(crate) fn remote_image_urls(&self) -> Vec<Arc<str>> {
         self.bottom_pane.remote_image_urls()
     }
 
@@ -1842,6 +1985,15 @@ impl ChatWidget {
 
     pub(crate) fn has_active_modal(&self) -> bool {
         self.bottom_pane.has_active_modal()
+    }
+
+    pub(crate) fn queued_prompt_needs_draw(&self) -> bool {
+        self.bottom_pane.queued_prompt_needs_draw()
+    }
+
+    /// Keep stale input blocked while a pending terminal drain defers the frame.
+    pub(crate) fn begin_prompt_draw(&mut self) {
+        self.bottom_pane.begin_prompt_draw();
     }
 
     pub(crate) fn show_esc_backtrack_hint(&mut self) {
@@ -1865,7 +2017,7 @@ impl ChatWidget {
         T: Into<AppCommand>,
     {
         let op: AppCommand = op.into();
-        if self.rejects_misalignment_policy_op(&op) {
+        if self.cloud_connection_pending() || self.rejects_misalignment_policy_op(&op) {
             return false;
         }
         if self.blocks_direct_input
@@ -1887,7 +2039,6 @@ impl ChatWidget {
         }
         match &self.codex_op_target {
             CodexOpTarget::Direct(codex_op_tx) => {
-                crate::session_log::log_outbound_op(&op);
                 let is_review = op.is_review();
                 if let Err(e) = codex_op_tx.send(op) {
                     tracing::error!("failed to submit op: {e}");
@@ -1898,6 +2049,16 @@ impl ChatWidget {
                 }
             }
             CodexOpTarget::AppEvent => {
+                if self.app_event_tx.routes_to_view()
+                    && let AppCommand::UserTurn {
+                        client_user_message_id,
+                        ..
+                    } = &op
+                {
+                    self.input_queue
+                        .awaiting_dispatch
+                        .push((client_user_message_id.clone(), Default::default()));
+                }
                 self.app_event_tx.send(AppEvent::CodexOp(op));
             }
         }
@@ -1920,7 +2081,6 @@ impl ChatWidget {
                 | AppCommand::Review { .. }
                 | AppCommand::RunUserShellCommand { .. }
         ) {
-            self.transcript.last_status_copy_targets = None;
             self.input_queue.user_turn_pending_start = true;
         }
         if matches!(op, AppCommand::Interrupt) && self.turn_lifecycle.agent_turn_running {
@@ -1936,6 +2096,8 @@ impl ChatWidget {
     }
 
     pub(crate) fn refresh_plugin_mentions(&mut self) {
+        self.bottom_pane
+            .set_cloud_plugin_refresh(self.thread_params_mode == crate::ThreadParamsMode::Cloud);
         if !self.config.features.enabled(Feature::Plugins) {
             self.bottom_pane.set_plugin_mentions(/*plugins*/ None);
             return;
@@ -1944,10 +2106,29 @@ impl ChatWidget {
         self.app_event_tx.send(AppEvent::RefreshPluginMentions);
     }
 
+    pub(crate) fn cloud_sign_in_changed(error: &color_eyre::Report) -> bool {
+        false
+    }
+
     pub(crate) fn on_plugin_mentions_loaded(
         &mut self,
-        plugins: Option<Vec<PluginCapabilitySummary>>,
+        result: color_eyre::Result<Option<Vec<PluginCapabilitySummary>>>,
     ) {
+        let plugins = match result {
+            Ok(plugins) => plugins,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "plugin/installed failed while refreshing plugin mention candidates"
+                );
+                if self.thread_params_mode != crate::ThreadParamsMode::Cloud
+                    || !Self::cloud_sign_in_changed(&error)
+                {
+                    return;
+                }
+                None
+            }
+        };
         if self.bottom_pane.plugins() == plugins.as_ref() {
             return;
         }
@@ -1956,6 +2137,9 @@ impl ChatWidget {
 
     pub(crate) fn sync_plugin_mentions_config(&mut self, config: &Config) {
         self.config.features = config.features.clone();
+        {}
+
+        self.needs_config_rebuild |= self.config.config_layer_stack != config.config_layer_stack;
         self.config.config_layer_stack = config.config_layer_stack.clone();
         self.config.memories = config.memories.clone();
         self.sync_mentions_v2_enabled();
@@ -1980,12 +2164,17 @@ impl ChatWidget {
         self.terminal_image_support = support;
     }
 
+    pub(crate) fn restored_running_turn_id(&self) -> Option<&str> {
+        self.last_turn_id()
+            .filter(|_| self.turn_lifecycle.running_from_history)
+    }
+
     pub(crate) fn last_turn_id(&self) -> Option<&str> {
         self.turn_lifecycle.last_turn_id.as_deref()
     }
 
     pub(crate) fn thread_id(&self) -> Option<ThreadId> {
-        self.thread_id
+        self.thread_id.or(self.pending_cloud_thread)
     }
 
     pub(crate) fn thread_name(&self) -> Option<String> {
@@ -2004,14 +2193,19 @@ impl ChatWidget {
     /// Returns a cache key describing the current in-flight cells for the transcript overlay.
     ///
     /// `Ctrl+T` renders committed transcript cells plus a render-only live tail derived from the
-    /// current active, realtime, and rate-limit cells, and the overlay caches that tail; this
-    /// key is what it uses to decide whether it must recompute. When there are no live cells, this
+    /// active cell, realtime cells, and live hints. The overlay uses this key to decide
+    /// whether it must recompute its cached tail. When there are no live cells, this
     /// returns `None` so the overlay can drop the tail entirely.
     ///
     /// Sources backed by external mutable state disable reuse even when revision and animation
     /// tick are unchanged. Stable sources still require a revision bump when their content changes.
     pub(crate) fn active_cell_transcript_key(&self) -> Option<ActiveCellTranscriptKey> {
-        let cell = self.transcript.active_cell.as_ref();
+        let cell = self.transcript.active_cell.as_deref();
+        let mut sources = cell
+            .into_iter()
+            .chain(self.live_auxiliary_cells())
+            .peekable();
+        sources.peek()?;
         let mut realtime_cells = self.realtime_conversation.live_transcript_cells();
         if cell.is_none()
             && self
@@ -2023,25 +2217,12 @@ impl ChatWidget {
         {
             return None;
         }
-        let live_sources: [Option<&dyn HistoryCell>; 1] = [cell.map(AsRef::as_ref)];
         Some(ActiveCellTranscriptKey {
-            cacheable: live_sources
-                .into_iter()
-                .flatten()
-                .chain(
-                    self.realtime_conversation
-                        .pending_history_cells
-                        .iter()
-                        .chain(self.realtime_conversation.live_transcript_cells())
-                        .map(AsRef::as_ref),
-                )
-                .all(HistoryCell::has_stable_transcript_height),
+            cacheable: sources.all(HistoryCell::has_stable_transcript_height),
             revision: self.transcript.active_cell_revision,
-            is_stream_continuation: cell
-                .map(|cell| cell.is_stream_continuation())
-                .unwrap_or(/*default*/ false),
+            is_stream_continuation: cell.is_some_and(HistoryCell::is_stream_continuation),
             animation_tick: cell
-                .and_then(|cell| cell.transcript_animation_tick())
+                .and_then(HistoryCell::transcript_animation_tick)
                 .or_else(|| realtime_cells.find_map(|cell| cell.transcript_animation_tick())),
         })
     }
@@ -2071,12 +2252,6 @@ impl ChatWidget {
     /// runtime overrides applied via TUI, e.g., model or approval policy).
     pub(crate) fn config_ref(&self) -> &Config {
         &self.config
-    }
-
-    pub(crate) fn new_status_indicator(
-        &self,
-    ) -> crate::status_indicator_widget::StatusIndicatorWidget {
-        self.bottom_pane.new_status_indicator()
     }
 
     #[cfg(test)]

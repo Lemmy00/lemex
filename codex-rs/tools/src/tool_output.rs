@@ -1,9 +1,11 @@
 use codex_code_mode::CodeModeToolResult;
+use codex_protocol::mcp::CallToolResult;
 use codex_protocol::models::AudioReference;
 use codex_protocol::models::FunctionCallOutputBody;
 use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::FunctionCallOutputPayload;
 use codex_protocol::models::ImageReference;
+use codex_protocol::models::McpOutputMode;
 use codex_protocol::models::ResponseInputItem;
 use codex_protocol::models::ToolResultMetadata;
 use codex_utils_path_uri::PathUri;
@@ -49,14 +51,25 @@ pub trait ToolOutput: Send {
 
     fn to_response_item(&self, call_id: &str, payload: &ToolPayload) -> ResponseInputItem;
 
+    /// Borrows the underlying MCP result when it has not been replaced by another output.
+    fn mcp_result(&self) -> Option<&CallToolResult> {
+        None
+    }
+
+    /// Identifies a committed operation performed by another tool during this call.
+    /// Its post-hook uses this name, and interruption preserves its execution outcome.
+    fn committed_tool_name(&self) -> Option<&str> {
+        None
+    }
+
     /// Returns the tool call id exposed to `PostToolUse` hooks for this output.
     fn post_tool_use_id(&self, call_id: &str) -> String {
         call_id.to_string()
     }
 
-    /// Returns the original local execution cwd for hook input, including delayed
-    /// results. Remote commands return `None` to retain the host hook cwd.
-    /// This does not change the local directory used to launch the hook process.
+    /// Returns the original effective execution cwd for hook input, including delayed
+    /// results. Hook dispatch retains the host fallback for remote tools' local hooks.
+    /// This does not change the directory used to launch the hook process.
     fn post_tool_use_cwd(&self) -> Option<PathUri> {
         None
     }
@@ -135,12 +148,20 @@ where
         (**self).post_tool_use_id(call_id)
     }
 
+    fn committed_tool_name(&self) -> Option<&str> {
+        (**self).committed_tool_name()
+    }
+
     fn post_tool_use_cwd(&self) -> Option<PathUri> {
         (**self).post_tool_use_cwd()
     }
 
     fn post_tool_use_input(&self, payload: &ToolPayload) -> Option<JsonValue> {
         (**self).post_tool_use_input(payload)
+    }
+
+    fn mcp_result(&self) -> Option<&CallToolResult> {
+        (**self).mcp_result()
     }
 
     fn post_tool_use_response(&self, call_id: &str, payload: &ToolPayload) -> Option<JsonValue> {
@@ -234,7 +255,7 @@ impl ToolOutput for JsonToolOutput {
 
 impl ToolOutput for codex_protocol::mcp::CallToolResult {
     fn log_output(&self) -> String {
-        let output = self.as_function_call_output_payload();
+        let output = self.as_function_call_output_payload(McpOutputMode::PreferStructured);
         // Do not fall back to serializing media or encrypted content into logs.
         output.body.to_text().unwrap_or_default()
     }
@@ -296,22 +317,22 @@ fn content_items_to_code_mode_result(items: &[FunctionCallOutputContentItem]) ->
             .iter()
             .filter_map(|item| match item {
                 FunctionCallOutputContentItem::InputText { text } if !text.trim().is_empty() => {
-                    Some(text.clone())
+                    Some(text.as_str())
                 }
                 FunctionCallOutputContentItem::InputImage {
                     image: ImageReference::Inline { image_url },
                     ..
-                } if !image_url.trim().is_empty() => Some(image_url.clone()),
+                } if !image_url.trim().is_empty() => Some(image_url.as_ref()),
                 FunctionCallOutputContentItem::InputImage {
                     image: ImageReference::File { file_id },
                     ..
-                } if !file_id.trim().is_empty() => Some(file_id.clone()),
+                } if !file_id.trim().is_empty() => Some(file_id.as_str()),
                 FunctionCallOutputContentItem::InputAudio {
                     audio: AudioReference::Inline { audio_url },
-                } if !audio_url.trim().is_empty() => Some(audio_url.clone()),
+                } if !audio_url.trim().is_empty() => Some(audio_url.as_str()),
                 FunctionCallOutputContentItem::InputAudio {
                     audio: AudioReference::File { file_id },
-                } if !file_id.trim().is_empty() => Some(file_id.clone()),
+                } if !file_id.trim().is_empty() => Some(file_id.as_str()),
                 FunctionCallOutputContentItem::InputText { .. }
                 | FunctionCallOutputContentItem::InputImage { .. }
                 | FunctionCallOutputContentItem::InputAudio { .. }

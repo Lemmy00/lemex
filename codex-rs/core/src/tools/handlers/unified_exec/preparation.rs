@@ -182,7 +182,9 @@ impl<'a> ParsedExecCommand<'a> {
                     turn_environment.config().windows_sandbox_type,
                     turn_environment.config().windows_sandbox_level,
                 ),
-                step.turn.network.is_some(),
+                step.turn
+                    .network_for(turn_environment.permission_profile())
+                    .is_some(),
             ) != SandboxType::None;
         // `to_abs_path()` alone cannot identify foreign drive paths: `file:///C:/repo` is
         // representable as `/C:/repo` on POSIX. Require the inferred convention to match too.
@@ -256,13 +258,13 @@ impl<'a> ParsedExecCommand<'a> {
             let Some(remote_shell) = turn_environment.shell.as_ref() else {
                 return Err(FunctionCallError::RespondToModel(format!(
                     "environment `{}` does not report a shell",
-                    turn_environment.selection.environment_id
+                    step.environment_name(turn_environment)?
                 )));
             };
             if detect_shell_type(Path::new(&requested_shell)) != Some(remote_shell.shell_type) {
                 return Err(FunctionCallError::RespondToModel(format!(
                     "environment `{}` only supports `{}`",
-                    turn_environment.selection.environment_id,
+                    step.environment_name(turn_environment)?,
                     remote_shell.name()
                 )));
             }

@@ -1,5 +1,6 @@
 //! Shared-host capacity, callback completion, and unrelated-session progress.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use codex_code_mode::CellId;
@@ -87,11 +88,13 @@ async fn assert_shared_capacity(
         let session = &sessions[index % sessions.len()];
         let request = ExecuteRequest {
             tool_call_id: format!("capacity-{index}"),
+            namespace_instructions: HashMap::new(),
             enabled_tools: vec![ToolDefinition {
                 name: "block".to_string(),
                 tool_name: ToolName::plain("block"),
                 description: String::new(),
                 kind: CodeModeToolKind::Function,
+                signature: None,
                 input_schema: None,
                 input_schema_max_bytes: None,
                 output_schema: None,
@@ -126,6 +129,7 @@ async fn assert_shared_capacity(
         .execute(
             ExecuteRequest {
                 tool_call_id: "unrelated-probe".to_string(),
+                namespace_instructions: HashMap::new(),
                 enabled_tools: Vec::new(),
                 source: "text('ready');".to_string(),
                 yield_time_ms: Some(60_000),

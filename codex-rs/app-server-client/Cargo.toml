@@ -21,12 +21,16 @@ codex-arg0 = { workspace = true }
 codex-config = { workspace = true }
 codex-login = { workspace = true }
 codex-core = { workspace = true }
+codex-core-plugins = { workspace = true }
 codex-exec-server = { workspace = true }
+codex-features = { workspace = true }
 codex-feedback = { workspace = true }
+codex-git-utils = { workspace = true }
 codex-http-client = { workspace = true }
 codex-model-provider = { workspace = true }
 codex-protocol = { workspace = true }
 codex-utils-absolute-path = { workspace = true }
+codex-utils-path-uri = { workspace = true }
 color-eyre = { workspace = true }
 futures = { workspace = true }
 serde = { workspace = true }
@@ -38,6 +42,8 @@ tracing = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]
+h2 = "0.4.19"
+http = { workspace = true }
 codex-uds = { workspace = true }
 tokio-tungstenite = { workspace = true }
 pretty_assertions = { workspace = true }

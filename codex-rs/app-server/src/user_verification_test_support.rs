@@ -150,6 +150,7 @@ impl Harness {
         let (sender, messages) = mpsc::channel(/*buffer*/ 16);
         let outgoing = Arc::new(OutgoingMessageSender::new(sender));
         let processor = Arc::new(MessageProcessor::new(MessageProcessorArgs {
+            inherit_launcher_mcp: false,
             cloud_skill_provider: None,
             outgoing: Arc::clone(&outgoing),
             arg0_paths: Arg0DispatchPaths::default(),

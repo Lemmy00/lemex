@@ -1,63 +1,44 @@
 #![cfg(test)]
 
 use super::*;
-use codex_tui::DaemonUpdateSource;
-use pretty_assertions::assert_eq;
-use std::os::unix::fs::PermissionsExt;
+use predicates::str::contains;
 
-#[test]
-fn package_update_runs_outside_the_project() -> anyhow::Result<()> {
-    const CHILD: &str = "CODEX_TEST_PACKAGE_UPDATE_CHILD";
+#[tokio::test]
+async fn package_update_runs_outside_the_project_without_updating_a_daemon() -> anyhow::Result<()> {
+    const CHILD: &str = "LEMEX_TEST_PACKAGE_UPDATE_CHILD";
     if std::env::var_os(CHILD).is_some() {
-        return run_update_action(UpdateAction::PnpmGlobalLatest, /*cli_executable*/ None);
+        return update_cli_and_daemon(
+            UpdateAction::PnpmGlobalLatest,
+            &CliConfigOverrides::default(),
+        )
+        .await;
     }
-
     let project = tempfile::tempdir()?;
     let bin = tempfile::tempdir()?;
     codex_utils_cargo_bin::write_executable(
         &bin.path().join("pnpm"),
-        "#!/bin/sh\npwd -P > \"$0.cwd\"\n",
+        "#!/bin/sh\npwd -P > \"$0.cwd\"\nprintf '%s\\n' \"$@\" > \"$0.args\"\n",
     )?;
-    assert_cmd::Command::new(std::env::current_exe()?)
-        .args([
-            "--exact",
-            "daemon_update_tests::package_update_runs_outside_the_project",
-        ])
-        .current_dir(project.path())
-        .env("TMPDIR", project.path())
-        .env("PATH", bin.path())
-        .env(CHILD, "1")
+    // A malformed daemon/config must not be read by an explicit npm package update.
+    std::fs::write(project.path().join("config.toml"), "[invalid")?;
+    let state = project.path().join("app-server-daemon");
+    std::fs::create_dir_all(&state)?;
+    std::fs::write(state.join("settings.json"), "{invalid")?;
+    let mut command = assert_cmd::Command::new(std::env::current_exe()?);
+    command.args(["--exact", "daemon_update_tests::package_update_runs_outside_the_project_without_updating_a_daemon", "--nocapture"])
+        .current_dir(project.path()).env_clear().env("LEMEX_HOME", project.path())
+        .env("TMPDIR", project.path()).env("PATH", bin.path()).env(CHILD, "1");
+    command
         .assert()
-        .success();
-
+        .success()
+        .stdout(contains("Update ran successfully"));
     let cwd = std::fs::read_to_string(bin.path().join("pnpm.cwd"))?;
-    assert!(!std::path::Path::new(cwd.trim_end()).starts_with(project.path().canonicalize()?));
-    Ok(())
-}
-
-#[test]
-fn daemon_handoff_uses_selected_executable_and_propagates_failure() -> anyhow::Result<()> {
-    let dir = tempfile::tempdir()?;
-    let executable = dir.path().join("launching CLI");
-    let receipt = dir.path().join("launching CLI.args");
-    codex_utils_cargo_bin::write_executable(
-        &executable,
-        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\n",
-    )?;
-    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(/*mode*/ 0o700))?;
-    for (source, expected) in [(
-        DaemonUpdateSource::ThisCli,
-        "app-server\ndaemon\nupdate\n--from-cli\n--yes\n",
-    )] {
-        run_update_action(UpdateAction::Daemon(source), Some(&executable))?;
-        assert_eq!(std::fs::read_to_string(&receipt)?, expected);
-    }
-    codex_utils_cargo_bin::write_executable(&executable, "#!/bin/sh\nexit 7\n")?;
-    let error = run_update_action(
-        UpdateAction::Daemon(DaemonUpdateSource::ThisCli),
-        Some(&executable),
-    )
-    .unwrap_err();
-    assert!(error.to_string().contains("Daemon update failed"));
+    assert!(!std::path::Path::new(cwd.trim()).starts_with(project.path().canonicalize()?));
+    let args = std::fs::read_to_string(bin.path().join("pnpm.args"))?;
+    assert_eq!(
+        args.lines().collect::<Vec<_>>(),
+        ["add", "-g", "@lemmy00/lemex"]
+    );
+    assert!(!args.contains("@openai/codex"));
     Ok(())
 }

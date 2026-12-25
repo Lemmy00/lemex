@@ -6,6 +6,7 @@ use crate::wrapping::word_wrap_lines;
 use codex_app_server_client::AppServerRequestHandle;
 use codex_app_server_protocol::BedrockCheckGovCloudRequirementsParams;
 use codex_app_server_protocol::BedrockCheckGovCloudRequirementsResponse;
+use codex_app_server_protocol::BedrockProviderId;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::RequestId;
 use crossterm::event::KeyEvent;

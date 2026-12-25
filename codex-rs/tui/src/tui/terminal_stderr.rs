@@ -252,7 +252,7 @@ mod tests {
     }
 
     #[test]
-    #[serial]
+    #[serial_test::serial]
     fn suppresses_stderr_only_while_terminal_is_owned() -> std::io::Result<()> {
         let mut output = tempfile::tempfile()?;
         let capture = CapturedStderr::start(&output)?;
@@ -282,7 +282,7 @@ mod tests {
     }
 
     #[test]
-    #[serial]
+    #[serial_test::serial]
     fn preserves_stderr_when_already_redirected() -> std::io::Result<()> {
         let mut output = tempfile::tempfile()?;
         let capture = CapturedStderr::start(&output)?;

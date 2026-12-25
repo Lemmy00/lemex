@@ -3,6 +3,24 @@
 use super::*;
 
 #[tokio::test]
+async fn existing_thread_picker_saves_only_a_model_switch() {
+    let (mut chat, mut rx, _) = make_chatwidget_manual(Some("gpt-5.5")).await;
+    handle_turn_started(&mut chat, "turn-1");
+    chat.open_reasoning_popup(get_available_model(&chat, "gpt-5.5"));
+    let popup = render_bottom_popup(&chat, /*width*/ 80);
+    insta::assert_snapshot!(popup.trim_end().lines().last().unwrap().trim(), @"enter session · esc back");
+    while rx.try_recv().is_ok() {}
+    chat.handle_key_event(KeyCode::Down.into());
+    chat.handle_key_event(KeyCode::Enter.into());
+    assert_matches!(rx.try_recv().unwrap(), AppEvent::SelectSessionModel { .. });
+
+    chat.open_reasoning_popup(get_available_model(&chat, "gpt-5.6-terra"));
+    while rx.try_recv().is_ok() {}
+    chat.handle_key_event(KeyCode::Enter.into());
+    assert_matches!(rx.try_recv().unwrap(), AppEvent::ApplyModelSelection { .. });
+}
+
+#[tokio::test]
 async fn session_model_selection_accepts_final_choices_without_saving() {
     check_session_selection(/*alternate_provider*/ false).await;
 }
@@ -176,6 +194,46 @@ async fn model_settings_only_command_accepts_the_current_hidden_model() {
 }
 
 #[tokio::test]
+async fn model_speed_completion_and_submission_follow_the_target_model() {
+    let (mut chat, mut events, _ops) = make_chatwidget_manual(Some("gpt-5.4")).await;
+    chat.thread_id = Some(ThreadId::new());
+    set_fast_mode_test_catalog(&mut chat);
+    Arc::make_mut(&mut chat.model_catalog).models_mut()[1]
+        .service_tiers
+        .push(codex_protocol::openai_models::ModelServiceTier {
+            id: "flex".into(),
+            name: "Flex".into(),
+            description: String::new(),
+        });
+    chat.set_feature_enabled(Feature::FastMode, /*enabled*/ true);
+
+    chat.bottom_pane
+        .set_composer_text("/model --speed=".into(), vec![], vec![]);
+    let popup = normalize_snapshot_paths(render_bottom_popup(&chat, /*width*/ 60));
+    chat.handle_model_command_args("--speed=flex");
+    let errors = drain_insert_history(&mut events);
+    let error = lines_to_single_string(&errors[0]);
+    insta::assert_snapshot!("model_speed_choices", format!("{popup}\n{error}"));
+
+    chat.bottom_pane
+        .set_composer_text("/model gpt-5.2 --speed=f".into(), vec![], vec![]);
+    chat.handle_key_event(KeyCode::Tab.into());
+    assert_eq!(
+        chat.bottom_pane.composer_text(),
+        "/model gpt-5.2 --speed=flex"
+    );
+    chat.handle_model_command_args("gpt-5.2 --speed=flex");
+    assert_matches!(events.try_recv(), Ok(AppEvent::SelectSessionModel {
+        model, service_tier: Some(tier), ..
+    }) if model == "gpt-5.2" && tier == "flex");
+
+    chat.bottom_pane
+        .set_composer_text("/model gpt-5.2 --speed=f".into(), vec![], vec![]);
+    chat.clear_account_models(/*except_provider*/ None);
+    assert!(chat.bottom_pane.no_modal_or_popup_active());
+}
+
+#[tokio::test]
 async fn session_model_selection_hides_conflicting_shortcut() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(Some("gpt-5.5")).await;
     let mut config = codex_config::types::TuiKeymap::default();
@@ -197,7 +255,7 @@ async fn session_model_selection_hides_conflicting_shortcut() {
 }
 
 #[tokio::test]
-async fn provider_switch_blocks_cached_choices_in_old_and_new_chats() {
+async fn unconfirmed_provider_switch_blocks_cached_choices_in_old_and_new_chats() {
     let (mut chat, mut events, _ops) = make_chatwidget_manual(Some("gpt-5.5")).await;
     let original = ThreadId::new();
     chat.thread_id = Some(original);
@@ -214,9 +272,10 @@ async fn provider_switch_blocks_cached_choices_in_old_and_new_chats() {
     chat.open_model_popup();
     let request = chat.model_popup_request_id.expect("catalog request");
     chat.open_reasoning_popup(model.clone());
-    *chat.model_catalog().provider_write.lock().await = true;
+    *chat.model_catalog().provider_write.lock().await =
+        crate::model_catalog::ProviderChange::Unconfirmed;
     chat.dismiss_stale_model_picker();
-    insta::assert_snapshot!(chat.model_picker_unavailable().unwrap(), @"The model list may be out of date. Restart the app server and TUI to refresh /model.");
+    insta::assert_snapshot!(chat.model_picker_unavailable().unwrap(), @"Restart Codex to refresh /model. Use /exit, then run codex again.");
     assert!(chat.no_modal_or_popup_active());
     assert!(!chat.on_models_loaded(request, Ok(vec![model])));
     for thread in [original, ThreadId::new()] {

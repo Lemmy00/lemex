@@ -1,5 +1,7 @@
 //! Renders client input as standalone items. WorldState tracks their fingerprints and history IDs.
 
+use super::DEFERRED_VALUES;
+use super::INPUT_SECTIONS;
 use super::PreviousSectionState;
 use super::SectionTransition;
 use super::WorldStateHash;
@@ -172,40 +174,64 @@ impl WorldStateSection for AdditionalContextState {
 }
 
 impl WorldStateSnapshot {
-    /// Steps have no new client submission. Carry the delivered section forward unchanged.
+    /// Steps have no new client submission. Carry the delivered sections forward unchanged.
     pub(crate) fn retain_input_context(&mut self, previous: &Self) {
-        if let Some(context) = previous.section(AdditionalContextState::ID) {
-            self.insert_section(AdditionalContextState::ID, context.clone());
+        for id in INPUT_SECTIONS.into_iter().chain([DEFERRED_VALUES]) {
+            if let Some(context) = previous.section(id) {
+                self.insert_section(id, context.clone());
+            }
         }
     }
+}
 
-    /// Keep active items in history order, refreshing ones shortened by generic retention.
-    pub(crate) fn restore_input_context(
-        &self,
-        replaced: &[ResponseItemEnvelope],
-        retained: &mut [ResponseItemEnvelope],
-    ) -> Vec<ResponseItemEnvelope> {
-        let Some(context) = self
-            .section(AdditionalContextState::ID)
-            .and_then(|section| Snapshot::deserialize(section).ok())
-        else {
-            return Vec::new();
+/// Full active envelopes from live history, including tool outputs shortened for the prompt.
+#[derive(Default)]
+pub(crate) struct ActiveInputContext<'a>(HashMap<ResponseItemId, &'a ResponseItemEnvelope>);
+
+impl<'a> ActiveInputContext<'a> {
+    pub(crate) fn from_history(history: &'a crate::context_manager::ContextManager) -> Self {
+        let Some(baseline) = history.world_state_baseline() else {
+            return Self::default();
         };
-        let mut active: HashMap<_, _> = context.into_values().map(|(_, id)| (id, None)).collect();
-        for item in retained {
-            if let Some(slot) = item.id().and_then(|id| active.get_mut(id)) {
-                *slot = Some(item);
+        let mut active: std::collections::HashSet<_> = INPUT_SECTIONS
+            .into_iter()
+            .filter_map(|id| baseline.section(id))
+            .filter_map(|section| Snapshot::deserialize(section).ok())
+            .flat_map(BTreeMap::into_values)
+            .map(|(_, id)| id)
+            .collect();
+        if active.is_empty() {
+            return Self::default();
+        }
+        Self(
+            history
+                .annotated_items()
+                .iter()
+                .filter_map(|item| {
+                    let id = item.id()?;
+                    active.take(id).map(|id| (id, item))
+                })
+                .collect(),
+        )
+    }
+
+    pub(crate) fn contains(&self, item: &ResponseItemEnvelope) -> bool {
+        item.id().is_some_and(|id| self.0.contains_key(id))
+    }
+
+    pub(crate) fn retain(
+        &self,
+        items: &[ResponseItemEnvelope],
+        selected: &mut BTreeMap<usize, ResponseItemEnvelope>,
+    ) {
+        if self.0.is_empty() {
+            return;
+        }
+        for (index, item) in items.iter().enumerate() {
+            if let Some(&original) = item.id().and_then(|id| self.0.get(id)) {
+                selected.insert(index, original.clone());
             }
         }
-        let mut missing = Vec::new();
-        for item in replaced {
-            match item.id().and_then(|id| active.remove(id)) {
-                Some(Some(existing)) => existing.item.clone_from(&item.item),
-                Some(None) => missing.push(item.clone()),
-                None => {}
-            }
-        }
-        missing
     }
 }
 

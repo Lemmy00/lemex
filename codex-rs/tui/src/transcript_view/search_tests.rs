@@ -112,6 +112,23 @@ fn search_match_separates_user_prompts_only_while_visible() {
 }
 
 #[test]
+fn partial_find_keeps_context_when_there_is_no_newer_match() {
+    use crate::transcript_view::tests;
+    let cells = vec![cell("context"), cell("needle")];
+    let (mut view, _) = tests::partial_chat(&cells, /*rows*/ 6);
+    view.begin_search();
+    view.paste_search("needle");
+    finish_scan(&mut view, &cells);
+    let found = tests::chat(&mut view, &cells, /*rows*/ 6);
+    insta::assert_debug_snapshot!(tests::text(&found), @r#""\n\n\ncontext\n\nneedle""#);
+    let next = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL);
+    view.handle_key(next, &cells);
+    finish_scan(&mut view, &cells);
+    assert!(matches!(view.search.progress, Progress::Exhausted));
+    assert_eq!(tests::chat(&mut view, &cells, /*rows*/ 6), found);
+}
+
+#[test]
 fn find_keeps_context_and_allows_reading_without_losing_the_query() {
     let cells = vec![
         cell("earlier needle"),
@@ -966,8 +983,9 @@ fn search_finds_the_first_older_entry_after_replaying_the_session_header() {
     view.handle_key(KeyCode::Enter.into(), &parked);
 
     let mut replayed = vec![header(), cell("recent needle")];
+    let mut view = view.take_for_replay(&parked);
     view.restore_after_replay(
-        &parked, &replayed, /*replay_may_have_output*/ false, /*replayed_live*/ None,
+        &replayed, /*replay_may_have_output*/ false, /*replayed_live*/ None,
     );
     view.handle_key(
         KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),

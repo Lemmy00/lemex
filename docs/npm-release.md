@@ -205,3 +205,21 @@ The advisory still requires 0.7.6 or later, which those parent constraints do
 not accept. The existing owner-approved exception remains limited to
 RUSTSEC-2026-0387; this review adds no vulnerability exception. Review again
 before each release, with the next scheduled review on 2026-12-11.
+
+Reviewed again on 2026-12-25 for 0.1.8: `elliptic-curve 0.13.8` still requires
+`crypto-bigint 0.5.5`. The existing owner-approved timing-risk exception remains
+limited to RUSTSEC-2026-0387; the currently recommended fixed series is 0.7.9+
+and does not satisfy those parent constraints. Review before each release and
+by 2027-01-08.
+
+[RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html) affects
+Dalek's AVX-512 backend. For the locked `curve25519-dalek 4.1.3`, the advisory's
+stable-Rust workaround applies: Cargo and the default Bazel toolchains both pin
+stable Rust 1.99.1 for all four native npm packages. The release and CI checks
+run `verify_lemex_release_toolchains.py`, which rejects `RUSTC_BOOTSTRAP`, a
+nightly native toolchain, or an unreviewed Dalek version. Upstream's Windows
+nightly lint toolchains remain constrained to Windows, which is not a native
+Lemex npm platform. The advisory-specific audit entry records this verified
+mitigation. Reassess it when changing a toolchain or Dalek; remove it after the
+parent crates accept the patched 5.1.0+ series. No cryptographic implementation
+is modified. Compatible Zstd and Rustix updates fix the remaining Rust findings.

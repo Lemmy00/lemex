@@ -103,7 +103,7 @@ async fn remote_session_saves_to_the_active_local_profile() -> anyhow::Result<()
 async fn failed_write_preserves_the_file_and_the_live_selection() -> anyhow::Result<()> {
     let mut app = make_test_app().await;
     let collector = Collector::new();
-    app.statusline_metrics = collector.metrics(&mut app.config);
+    app.statusline_metrics = collector.metrics();
     let path = app.local_settings.user_config_path.clone();
     for tool in ["usage", "other", "other"] {
         let selection = StatusLineSelection::Mcp(StatusLineProviderId {
@@ -156,10 +156,14 @@ async fn reloading_the_local_provider_preserves_the_server_feature_gate() {
         .into(),
     )];
     app.refresh_in_memory_config_from_disk().await.unwrap();
-    assert!(!render_bottom_popup(&app.chat_widget, /*width*/ 80).contains("Initializing…"));
+    assert!(
+        !render_bottom_popup(&app.chat_widget, /*width*/ 80).contains("Initializing status line…")
+    );
     app.chat_widget.statusline_feature_enabled = true;
     app.chat_widget.refresh_status_line();
-    assert!(render_bottom_popup(&app.chat_widget, /*width*/ 80).contains("Initializing…"));
+    assert!(
+        render_bottom_popup(&app.chat_widget, /*width*/ 80).contains("Initializing status line…")
+    );
 
     let selected = app
         .local_settings
@@ -179,5 +183,7 @@ async fn reloading_the_local_provider_preserves_the_server_feature_gate() {
     );
     std::fs::write(&path, configured.replace("= true", "= false")).unwrap();
     app.refresh_in_memory_config_from_disk().await.unwrap();
-    assert!(render_bottom_popup(&app.chat_widget, /*width*/ 80).contains("Initializing…"));
+    assert!(
+        render_bottom_popup(&app.chat_widget, /*width*/ 80).contains("Initializing status line…")
+    );
 }

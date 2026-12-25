@@ -44,7 +44,9 @@ pub enum SlashCommand {
     Plan,
     Voice,
     Goal,
+    Persistent,
     Agents,
+
     Side,
     Btw,
     Copy,
@@ -84,6 +86,12 @@ pub enum SlashCommand {
     MemoryDrop,
     #[strum(serialize = "debug-m-update")]
     MemoryUpdate,
+}
+
+enum DuringTask {
+    Run,
+    Queue,
+    Disable,
 }
 
 impl SlashCommand {
@@ -138,7 +146,9 @@ impl SlashCommand {
             }
             SlashCommand::Plan => "switch to Plan mode",
             SlashCommand::Voice => "start or stop voice; use /voice settings to choose a voice",
+            SlashCommand::Persistent => "enable persistent mode",
             SlashCommand::Goal => "set or view the goal for a long-running task",
+
             SlashCommand::Agents => "open the agent command center",
             SlashCommand::MultiAgents => "switch between this session's subagents",
             SlashCommand::Side | SlashCommand::Btw => "start a side conversation",
@@ -201,6 +211,7 @@ impl SlashCommand {
         matches!(
             self,
             SlashCommand::Copy
+                | SlashCommand::Archive
                 | SlashCommand::Agents
                 | SlashCommand::Export
                 | SlashCommand::Raw
@@ -217,10 +228,20 @@ impl SlashCommand {
         )
     }
 
+    /// Switching away from a running turn requires a resumable source thread.
+    pub(crate) fn switches_session(self) -> bool {
+        matches!(self, Self::New | Self::Resume | Self::Clear | Self::Fork)
+    }
+
+    /// These commands start a turn or change how the next turn runs.
+    pub(crate) fn queues_during_task(self) -> bool {
+        matches!(self.during_task(), DuringTask::Queue)
+    }
+
     /// Whether dispatch needs thread state to validate this command before consuming its draft.
     /// The composer must defer busy-state rejection and draft clearing for these commands.
     pub(crate) fn requires_dispatch_validation(self) -> bool {
-        matches!(self, SlashCommand::Fork | SlashCommand::Review)
+        self.switches_session() || self.queues_during_task()
     }
 
     /// Commands the TUI can handle locally while disconnected from its app server.
@@ -254,40 +275,44 @@ impl SlashCommand {
         )
     }
 
-    /// Whether this command can be run while a task is in progress.
+    /// Whether the command can be submitted while a task is in progress.
     pub fn available_during_task(self) -> bool {
+        !matches!(self.during_task(), DuringTask::Disable)
+    }
+
+    fn during_task(self) -> DuringTask {
         match self {
-            SlashCommand::New
-            | SlashCommand::Delete
-            | SlashCommand::Fork
-            | SlashCommand::Worktree
-            | SlashCommand::Init
-            | SlashCommand::Compact
-            | SlashCommand::Recap
-            | SlashCommand::Export
-            | SlashCommand::Keymap
-            | SlashCommand::Tui
-            | SlashCommand::Vim
-            | SlashCommand::ElevateSandbox
-            | SlashCommand::Experimental
-            | SlashCommand::Memories
-            | SlashCommand::Import
+            SlashCommand::Compact
             | SlashCommand::Review
             | SlashCommand::Plan
+            | SlashCommand::Init => DuringTask::Queue,
+            SlashCommand::Worktree
+            | SlashCommand::ElevateSandbox
+            | SlashCommand::Import
             | SlashCommand::Cd
-            | SlashCommand::Clear
             | SlashCommand::MemoryDrop
-            | SlashCommand::MemoryUpdate => false,
+            | SlashCommand::MemoryUpdate => DuringTask::Disable,
             SlashCommand::Diff
             | SlashCommand::Archive
+            | SlashCommand::Delete
+            | SlashCommand::Recap
+            | SlashCommand::Export
+            | SlashCommand::Clear
+            | SlashCommand::Fork
+            | SlashCommand::New
             | SlashCommand::Resume
             | SlashCommand::History
             | SlashCommand::Model
             | SlashCommand::Presets
             | SlashCommand::Daybreak
             | SlashCommand::Permissions
+            | SlashCommand::Keymap
+            | SlashCommand::Vim
+            | SlashCommand::Experimental
+            | SlashCommand::Memories
             | SlashCommand::Copy
             | SlashCommand::Raw
+            | SlashCommand::Tui
             | SlashCommand::Rename
             | SlashCommand::Mention
             | SlashCommand::Skills
@@ -302,6 +327,7 @@ impl SlashCommand {
             | SlashCommand::Ps
             | SlashCommand::Stop
             | SlashCommand::Goal
+            | SlashCommand::Persistent
             | SlashCommand::Voice
             | SlashCommand::Mcp
             | SlashCommand::Plugins
@@ -313,11 +339,13 @@ impl SlashCommand {
             | SlashCommand::Quit
             | SlashCommand::Exit
             | SlashCommand::Side
-            | SlashCommand::Btw => true,
-            SlashCommand::Rollout => true,
-            SlashCommand::TestApproval => true,
-            SlashCommand::Agents | SlashCommand::MultiAgents => true,
-            SlashCommand::Config | SlashCommand::Theme => false,
+            | SlashCommand::Btw
+            | SlashCommand::Rollout
+            | SlashCommand::TestApproval
+            | SlashCommand::Agents
+            | SlashCommand::MultiAgents
+            | SlashCommand::Config
+            | SlashCommand::Theme => DuringTask::Run,
         }
     }
 
@@ -345,29 +373,6 @@ mod tests {
     use std::str::FromStr;
 
     use super::SlashCommand;
-
-    #[test]
-    fn lemex_keeps_coding_and_voice_without_account_or_pet_commands() {
-        for name in ["apps", "pets", "pet", "analytics"] {
-            assert!(
-                SlashCommand::from_str(name).is_err(),
-                "unexpected command: {name}"
-            );
-        }
-        let commands = super::built_in_slash_commands();
-        for command in [
-            SlashCommand::Model,
-            SlashCommand::Voice,
-            SlashCommand::Mcp,
-            SlashCommand::Status,
-            SlashCommand::History,
-            SlashCommand::Resume,
-            SlashCommand::Diff,
-            SlashCommand::Review,
-        ] {
-            assert!(commands.iter().any(|(_, candidate)| *candidate == command));
-        }
-    }
 
     #[test]
     fn stop_command_is_canonical_name() {
@@ -402,5 +407,28 @@ mod tests {
     #[test]
     fn desktop_handoff_is_not_a_lemex_command() {
         assert!(SlashCommand::from_str("app").is_err());
+    }
+
+    #[test]
+    fn lemex_keeps_coding_and_voice_without_account_or_pet_commands() {
+        for name in ["apps", "pets", "pet", "analytics", "dot", "logout"] {
+            assert!(
+                SlashCommand::from_str(name).is_err(),
+                "unexpected command: {name}"
+            );
+        }
+        let commands = super::built_in_slash_commands();
+        for command in [
+            SlashCommand::Model,
+            SlashCommand::Voice,
+            SlashCommand::Mcp,
+            SlashCommand::Status,
+            SlashCommand::History,
+            SlashCommand::Resume,
+            SlashCommand::Diff,
+            SlashCommand::Review,
+        ] {
+            assert!(commands.iter().any(|(_, candidate)| *candidate == command));
+        }
     }
 }

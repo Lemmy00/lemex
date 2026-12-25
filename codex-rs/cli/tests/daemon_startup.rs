@@ -3,10 +3,46 @@
 use anyhow::Context as _;
 use anyhow::Result;
 use anyhow::ensure;
+use codex_protocol::config_types::WebSearchMode;
+use pretty_assertions::assert_eq;
 use std::collections::VecDeque;
 use std::fs;
 use std::process::Command;
 use std::time::Duration;
+
+const LEGACY_RESUME_TOKEN: &str = "test-legacy-pane-token-0123456789";
+
+#[cfg(target_os = "linux")]
+fn check_terminal_resume_procfs(
+    pid: u32,
+    executable: &std::path::Path,
+    cwd: &std::path::Path,
+    token: &str,
+) -> Result<()> {
+    let proc = std::path::PathBuf::from(format!("/proc/{pid}"));
+    assert_eq!(fs::read_link(proc.join("exe"))?, executable.canonicalize()?);
+    assert_eq!(fs::read_link(proc.join("cwd"))?, cwd.canonicalize()?);
+    let environment = fs::read(proc.join("environ"))?;
+    // Check the full mask, including the first and last bytes of each value.
+    // A similarly named variable must survive the exact-key match.
+    for (key, value) in [
+        ("OSC7577_TOKEN", "*".repeat(token.len())),
+        (
+            "PROGRAM_RESUME_TOKEN",
+            "*".repeat(LEGACY_RESUME_TOKEN.len()),
+        ),
+        ("OSC7577_TOKEN_CONTROL", "unchanged".to_string()),
+    ] {
+        let expected = format!("{key}={value}");
+        ensure!(
+            environment
+                .split(|byte| *byte == 0)
+                .any(|entry| entry == expected.as_bytes()),
+            "unexpected procfs value for {key}"
+        );
+    }
+    Ok(())
+}
 
 #[tokio::test]
 #[cfg(unix)]
@@ -28,6 +64,12 @@ async fn auto_daemon_start_attaches_to_shared_server() -> Result<()> {
 
 #[tokio::test]
 #[cfg(unix)]
+async fn terminal_resume_reports_the_native_executable_and_clears_on_quit() -> Result<()> {
+    daemon_startup("restore").await
+}
+
+#[tokio::test]
+#[cfg(unix)]
 async fn agents_can_offer_restart_for_managed_daemon() -> Result<()> {
     daemon_startup("agents").await
 }
@@ -36,6 +78,18 @@ async fn agents_can_offer_restart_for_managed_daemon() -> Result<()> {
 #[cfg(unix)]
 async fn agents_no_daemon_uses_embedded_even_with_a_running_daemon() -> Result<()> {
     daemon_startup("agents-no-daemon").await
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn signed_out_custom_oss_provider_skips_a_running_daemon() -> Result<()> {
+    daemon_startup("oss-custom-cli").await
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn signed_out_configured_oss_provider_skips_daemon_auto_start() -> Result<()> {
+    daemon_startup("oss-custom-config").await
 }
 
 #[tokio::test]
@@ -95,6 +149,26 @@ async fn stopped_daemon_requires_confirmation_to_disable_persisted_features() ->
 #[tokio::test]
 async fn daemon_exclusion_survives_resume_picker() -> Result<()> {
     daemon_startup("resume").await
+}
+
+#[tokio::test]
+async fn missing_resume_prints_the_migration_hint_once_before_the_error() -> Result<()> {
+    daemon_startup("missing-resume").await
+}
+
+#[tokio::test]
+async fn database_recovery_prints_the_migration_hint_once_before_the_error() -> Result<()> {
+    daemon_startup("db-recovery").await
+}
+
+#[tokio::test]
+async fn add_dir_failure_prints_the_migration_hint_once_before_exiting() -> Result<()> {
+    daemon_startup("invalid-add-dir").await
+}
+
+#[tokio::test]
+async fn resume_picker_escape_preserves_approve_for_me() -> Result<()> {
+    daemon_startup("resume-fresh").await
 }
 
 #[tokio::test]
@@ -172,17 +246,21 @@ async fn restrictive_launcher_uses_embedded_if_daemon_cannot_start() -> Result<(
 
 #[tokio::test]
 #[cfg(unix)]
-async fn bedrock_onboarding_discovers_credentials_on_the_running_daemon() -> Result<()> {
+async fn bedrock_onboarding_starts_runtime_thread_with_running_daemon_credentials() -> Result<()> {
     daemon_startup("bedrock-running").await
 }
 
 async fn daemon_startup(command: &str) -> Result<()> {
+    // The terminal matcher strips whitespace from the rendered model name.
+    const MODEL_LABEL: &str = "GPT-5.6Terra";
+
     #[cfg(windows)]
     let elevated = codex_app_server_daemon::is_elevated()?;
     #[cfg(not(windows))]
     let elevated = false;
     let elevated_launch = command.starts_with("elevated");
-    let codex = codex_utils_cargo_bin::cargo_bin("lemex")?.canonicalize()?;
+    let custom_oss = command.starts_with("oss-custom-");
+    let codex = codex_utils_cargo_bin::cargo_bin("codex")?.canonicalize()?;
     let workspace = tempfile::tempdir()?;
     let workspace_path = workspace.path().canonicalize()?;
     #[cfg(unix)]
@@ -200,6 +278,7 @@ async fn daemon_startup(command: &str) -> Result<()> {
             .success(),
         "failed to prepare CLI test executable"
     );
+    let mismatch = command.starts_with("mismatch-");
     let bedrock_onboarding = matches!(command, "bedrock" | "bedrock-running");
     let trust_restart = matches!(command, "agents-trust-restart" | "startup-trust-restart");
     if trust_restart {
@@ -209,23 +288,70 @@ async fn daemon_startup(command: &str) -> Result<()> {
             "# project settings\n",
         )?;
     }
+    let model = if command == "discovered" {
+        Some(
+            app_test_support::create_mock_responses_server_sequence_unchecked(vec![
+                app_test_support::create_final_assistant_message_sse_response(
+                    "Before restart reply",
+                )?,
+                app_test_support::create_final_assistant_message_sse_response(
+                    "After restart reply",
+                )?,
+            ])
+            .await,
+        )
+    } else {
+        None
+    };
     fs::write(
         home.path().join("config.toml"),
         format!(
-            "model = \"gpt-5.6-terra\"\n\
-         features.daemon_auto_start = true\nfeatures.bedrock_setup_wizard = true\ncli_auth_credentials_store = \"file\"\n\
+            "{}\nfeatures.daemon_auto_start = true\nfeatures.bedrock_setup_wizard = true\n\
+         cli_auth_credentials_store = \"file\"\n\
          suppress_unstable_features_warning = true\nanalytics.enabled = false\n\
          windows.sandbox = \"unelevated\"\n\
          tui.disable_paste_burst = true\n\
          {}\n\
          notice.model_migrations.\"gpt-5.6-terra\" = \"gpt-6-sol\"\n\
          [projects.{}]\n{}\n",
-            if command == "discovered" {
-                "tui.status_line=[\"model\",\"thread-id\",\"thread-name\"]\nfeatures.daemon_auto_start=false"
-            } else if bedrock_onboarding {
-                "features.gcp_setup_wizard=false"
+            if command == "oss-custom-config" {
+                "oss_provider = 'local'"
+            } else if command == "bedrock-running" {
+                // Let the first thread use the model from the selected provider's catalog.
+                "tui.status_line=[\"provider\"]"
+            } else if command == "discovered" {
+                "model = \"test-model\""
             } else {
-                ""
+                "model = \"gpt-5.6-terra\""
+            },
+            if custom_oss {
+                "tui.status_line=['provider']\n\
+                 model_providers.local.name = 'Local'\n\
+                 model_providers.local.base_url = 'http://127.0.0.1:9/v1'\n\
+                 model_providers.local.requires_openai_auth = false"
+                    .to_string()
+            } else if let Some(model) = &model {
+                format!(
+                    r#"tui.status_line = ["model", "thread-id", "thread-name"]
+features.daemon_auto_start = false
+otel.metrics_exporter = "none"
+check_for_update_on_startup = false
+web_search = "disabled"
+model_provider = "local"
+model_providers.local = {{ name = "local", base_url = "{}/v1", wire_api = "responses" }}"#,
+                    model.uri(),
+                )
+            } else if command == "restore" {
+                // Bazel may stage the native executable inside the default temporary write grant.
+                "default_permissions=\":read-only\"\ntui.status_line=[\"model\",\"thread-id\",\"thread-name\"]".to_string()
+            } else if matches!(command, "start" | "resume-fresh")
+                || (mismatch && command != "mismatch-cancel")
+            {
+                "tui.status_line = ['model', 'thread-id']".to_string()
+            } else if bedrock_onboarding {
+                "features.gcp_setup_wizard=false\nfeatures.gateway_setup_wizard=false".to_string()
+            } else {
+                String::new()
             },
             serde_json::to_string(&workspace_path)?,
             if trust_restart {
@@ -249,7 +375,7 @@ async fn daemon_startup(command: &str) -> Result<()> {
     let persisted = command == "mismatch-disable-persisted";
     let disabling = matches!(command, "mismatch-disable" | "mismatch-disable-persisted");
     let restart = command == "mismatch-restart" || disabling;
-    if !bedrock_onboarding {
+    if !bedrock_onboarding && !custom_oss {
         fs::write(
             home.path().join("auth.json"),
             r#"{"LEMEX_API_KEY":"daemon-startup-test","tokens":null,"last_refresh":null}"#,
@@ -258,6 +384,8 @@ async fn daemon_startup(command: &str) -> Result<()> {
     let mut env = std::env::vars().collect::<std::collections::HashMap<_, _>>();
     for key in [
         "CODEX_EXEC_SERVER_URL",
+        "CODEX_OSS_BASE_URL",
+        "CODEX_OSS_PORT",
         "LEMEX_ACCESS_TOKEN",
         "LEMEX_API_KEY",
         "CODEX_CLOUD_TASKS_MODE",
@@ -268,17 +396,42 @@ async fn daemon_startup(command: &str) -> Result<()> {
     ] {
         env.remove(key);
     }
-    env.insert("LEMEX_HOME".into(), home.path().display().to_string());
+    // Keep the restore case on the default home, including a symlinked ~/.codex.
+    #[cfg(unix)]
+    let user_home = tempfile::tempdir()?;
+    #[cfg(unix)]
+    if command == "restore" {
+        std::os::unix::fs::symlink(home.path(), user_home.path().join(".codex"))?;
+        env.insert("HOME".into(), user_home.path().display().to_string());
+        // A project first on PATH must not redirect the absolute resume command.
+        let path = env.entry("PATH".into()).or_default();
+        *path = format!("{}:{path}", workspace_path.display());
+    }
+    env.insert("CODEX_HOME".into(), home.path().display().to_string());
     env.insert(
         "LEMEX_SQLITE_HOME".into(),
         home.path().display().to_string(),
     );
     env.insert("TERM".into(), "xterm-256color".into());
+    env.remove("OSC7577_TOKEN");
+    env.remove("PROGRAM_RESUME_TOKEN");
+    let token = "test-pane-token-0123456789";
+    if matches!(command, "restore" | "resume") {
+        env.retain(|key, _| {
+            !key.starts_with("TMUX")
+                && !key.starts_with("ZELLIJ")
+                && !matches!(key.as_str(), "STY" | "SSH_TTY" | "SSH_CONNECTION")
+        });
+        env.insert("OSC7577_TOKEN".into(), token.into());
+        env.insert("PROGRAM_RESUME_TOKEN".into(), LEGACY_RESUME_TOKEN.into());
+        env.insert("OSC7577_TOKEN_CONTROL".into(), "unchanged".into());
+    }
     let mut args = vec!["--no-alt-screen".to_string()];
     let mut steps: VecDeque<(&str, &[u8])> = VecDeque::new();
     if matches!(
         command,
         "start"
+            | "restore"
             | "agents"
             | "agents-no-daemon"
             | "agents-untrusted"
@@ -288,6 +441,7 @@ async fn daemon_startup(command: &str) -> Result<()> {
             | "restrictive-job"
             | "embedded-existing"
     ) || mismatch
+        || custom_oss
         || trust_restart
     {
         // A selected package with a stopped daemon avoids installing a release.
@@ -318,6 +472,7 @@ async fn daemon_startup(command: &str) -> Result<()> {
     let pid_file = home.path().join("app-server-daemon/daemon.pid");
     let result = async {
         let mut existing_daemon = if matches!(command, "bedrock-running" | "discovered" | "agents-no-daemon" | "embedded-existing")
+            || command == "oss-custom-cli"
             || (mismatch && !disabling)
         {
             if command == "bedrock-running" {
@@ -326,6 +481,7 @@ async fn daemon_startup(command: &str) -> Result<()> {
                 env.insert("AWS_SHARED_CREDENTIALS_FILE".into(), "/dev/null".into());
                 env.remove("AWS_ACCESS_KEY_ID");
                 env.remove("AWS_SECRET_ACCESS_KEY");
+                env.insert("AWS_REGION".into(), "us-west-2".into());
                 env.insert("AWS_BEARER_TOKEN_BEDROCK".into(), "daemon-only-test-token".into());
             }
             let started = Command::new(&codex)
@@ -344,21 +500,49 @@ async fn daemon_startup(command: &str) -> Result<()> {
             None
         };
         let expected = if embedded_default {
-            steps.push_back(("GPT-5.6-Terra", b"/status\r"));
+            steps.push_back((MODEL_LABEL, b"/status\r"));
             "Model:"
+        } else if command == "restore" {
+            MODEL_LABEL
+        } else if matches!(command, "missing-resume" | "db-recovery") {
+            if command == "db-recovery" {
+                let sqlite = codex_state::SqliteConfig::new_for_testing(
+                    home.path().to_path_buf().try_into()?,
+                );
+                fs::write(sqlite.state_db_path(), b"not a SQLite database")?;
+            }
+            let missing_id = "00000000-0000-0000-0000-000000000001";
+            args.extend(["-c", "log_dir=logs", "resume", missing_id].map(str::to_owned));
+            "NosavedsessionfoundwithID"
+        } else if command == "invalid-add-dir" {
+            args.extend(["--config", "log_dir=logs", "--sandbox", "read-only", "--add-dir", "."].map(str::to_owned));
+            "Erroraddingdirectories:"
         } else if command == "start" {
-            // The draft header is visible before the session's command composer is ready.
-            steps.push_back(("GPT-5.6-Terra", b"/status\r"));
+            args.extend(["--search".into(), "--approve-for-me".into()]);
+            steps.push_back((MODEL_LABEL, b"/status\r"));
             "Server:Localbackgroundserver"
+        } else if command == "resume-fresh" {
+            args.extend(["--sandbox", "read-only", "resume", "--approve-for-me", "--add-dir", ".", "--strict-config"].map(String::from));
+            steps.push_back(("Nosessionsyet", b"\x1b"));
+            steps.push_back((MODEL_LABEL, b"/status\r"));
+            steps.push_back(("Sessionstatus", b"\x1b[C"));
+            "Approveforme"
+        } else if custom_oss {
+            args.extend(["--oss".into(), "-m".into(), "gpt-5.6-terra".into()]);
+            if command == "oss-custom-cli" {
+                args.extend(["--local-provider".into(), "local".into()]);
+            }
+            steps.push_back(("provider:local", b"/daemon\r"));
+            "Notconnectedtothelocalbackgroundserver"
         } else if command == "agents-no-daemon" {
             args.extend(["agents".into(), "--no-daemon".into()]);
             steps.push_back(("Notasksyet", b"n"));
-            steps.push_back(("GPT-5.6-Terra", b"/daemon\r"));
+            steps.push_back((MODEL_LABEL, b"/daemon\r"));
             "Notconnectedtothelocalbackgroundserver"
         } else if command == "agents" {
             args.push("agents".into());
             steps.push_back(("Notasksyet", b"n"));
-            steps.push_back(("GPT-5.6-Terra", b"/daemon\r"));
+            steps.push_back((MODEL_LABEL, b"/daemon\r"));
             steps.push_back(("Restartbackgroundserver", b"\x1b[F\r"));
             "Restartbackgroundserver?"
         } else if trust_restart {
@@ -375,27 +559,31 @@ async fn daemon_startup(command: &str) -> Result<()> {
             steps.push_back(("Notasksyet", b"n"));
             "entercontinue·escback"
         } else if command == "discovered" {
-            args.extend(["--disable".into(), "daemon_auto_start".into()]);
-            // Empty drafts need not survive a daemon restart. Renaming materializes the
-            // thread; wait for the confirmed footer name, not the echoed command.
-            steps.push_back(("GPT-5.6-Terra", b"/rename daemon-restart-test\r"));
-            steps.push_back(("·daemon-restart-test", b"/daemon\r"));
+            args.extend(["--search".into(), "--disable".into(), "daemon_auto_start".into()]);
+            // A confirmed name prevents automatic title requests from consuming the
+            // mock responses reserved for the two user turns.
+            steps.push_back(("test-model", b"/rename daemon-restart-test\r"));
+            steps.push_back(("·daemon-restart-test", b"first prompt\r"));
+            steps.push_back(("Beforerestartreply", b"/daemon\r"));
             steps.push_back(("Restartbackgroundserver", b"2"));
             steps.push_back(("Restartbackgroundserver?", b"2\r"));
             // Offline editing preserves text but suppresses Enter. Observe the command
             // popup in a complete connected frame before submitting the retained draft.
-            steps.push_back(("GPT-5.6-Terra", b"/status"));
+            steps.push_back(("test-model", b"/status"));
             steps.push_back(("/statusshowcurrentsessionconfigurationandtokenusage", b"\r"));
-            "Server:Localbackgroundserver"
+            // Close the status dialog and wait for the conversation footer to return.
+            steps.push_back(("Server:Localbackgroundserver", b"\x1b"));
+            steps.push_back(("·daemon-restart-test", b"second prompt\r"));
+            "Afterrestartreply"
         } else if elevated_launch || command == "restrictive-job" && elevated {
             if let Some(action) = command.strip_prefix("elevated-") {
                 args.push(action.into());
                 steps.push_back(("Nosessionsyet", b"\x1b"));
             }
-            steps.push_back(("GPT-5.6-Terra", b"\x14"));
+            steps.push_back((MODEL_LABEL, b"\x14"));
             "Runningasadministrator:sharedbackgroundserverdisabled."
         } else if command == "restrictive-job" {
-            steps.push_back(("GPT-5.6-Terra", b"\x14"));
+            steps.push_back((MODEL_LABEL, b"\x14"));
             "Runningwithoutthesharedbackgroundserver:thisWindowslauncher"
         } else if mismatch {
             args.extend(if disabling && !persisted {
@@ -413,16 +601,17 @@ async fn daemon_startup(command: &str) -> Result<()> {
             if command == "mismatch-cancel" {
                 "--no-daemon"
             } else {
-                steps.push_back(("GPT-5.6-Terra", b"/status\r"));
+                steps.push_back((MODEL_LABEL, b"/status\r"));
                 if restart { "Server:Localbackgroundserver" } else { "Model:" }
             }
         } else if command == "bedrock-running" {
             env.remove("AWS_BEARER_TOKEN_BEDROCK");
             steps.push_back(("UseanAPIkeyoranotherprovider", b"3"));
             steps.push_back(("UseAmazonBedrock", b"2"));
-            "Continuewithdetectedcredentials"
+            steps.push_back(("Continuewithdetectedcredentials", b"\r"));
+            "provider:amazon-bedrock-runtime"
         } else if bedrock_onboarding {
-            // With GCP disabled, only Bedrock makes the sign-in menu advertise another provider.
+            // Only Bedrock should make the sign-in menu advertise another provider in this test.
             "UseanAPIkeyoranotherprovider"
         } else {
             args.extend([command.into(), "--strict-config".into()]);
@@ -453,7 +642,7 @@ async fn daemon_startup(command: &str) -> Result<()> {
             } else {
                 steps.push_back(("Nosessionsyet", b"\x1b"));
             }
-            steps.push_back(("GPT-5.6-Terra", b"\x14"));
+            steps.push_back((MODEL_LABEL, b"\x14"));
             if elevated {
                 "Runningasadministrator:sharedbackgroundserverdisabled."
             } else {
@@ -517,6 +706,10 @@ async fn daemon_startup(command: &str) -> Result<()> {
                 let Some(bytes) = bytes else { break };
                 output.push_str(&String::from_utf8_lossy(&bytes));
                 screen.process(&bytes);
+                if command == "resume" {
+                    // The picker requires --strict-config, which a plain restore would drop.
+                    ensure!(!output.contains("\x1b]7577;"));
+                }
                 for (query, reply) in &mut queries {
                     if !query.is_empty() && output.contains(*query) {
                         writer.send(reply.to_vec()).await?;
@@ -547,17 +740,18 @@ async fn daemon_startup(command: &str) -> Result<()> {
                             continue;
                         }
                     }
+                    // The model is visible before the thread attaches. Attachment dismisses
+                    // an open status panel, so wait for the thread ID in the footer.
+                    if (*ready == "test-model" || *input == b"/status\r")
+                        && !screen.screen().contents().split_whitespace().any(|part| {
+                            codex_protocol::ThreadId::from_string(part).is_ok()
+                        })
+                    {
+                        continue;
+                    }
                     if command == "discovered" {
                         if *ready == "Restartbackgroundserver?" {
                             existing_daemon = Some(fs::read(&pid_file)?);
-                        } else if *ready == "GPT-5.6-Terra" {
-                            // The header renders before thread/start completes. Wait for the
-                            // live status line to confirm there is a session to reconnect.
-                            if !screen.screen().contents().split_whitespace().any(|part| {
-                                codex_protocol::ThreadId::from_string(part).is_ok()
-                            }) {
-                                continue;
-                            }
                         }
                         // A replacement PID can appear before the TUI observes the disconnect.
                         // Wait for reconnect to clear/rebuild the transcript, so the old
@@ -599,6 +793,18 @@ async fn daemon_startup(command: &str) -> Result<()> {
                     steps.pop_front();
                     output.clear();
                 } else if steps.is_empty() && text.contains(expected) {
+                    if command == "db-recovery" {
+                        ensure!(home.path().join("db-backups").is_dir(), "expected a database backup");
+                    }
+                    if matches!(command, "missing-resume" | "db-recovery" | "invalid-add-dir") {
+                        let hint = "-c/--configisdeprecatedforlog_dir.";
+                        ensure!(
+                            text.matches(hint).count() == 1
+                                && text.split_once(expected).is_some_and(|(before, _)| before.contains(hint)),
+                            "expected one migration hint before the {command} error: {}",
+                            screen.screen().contents()
+                        );
+                    }
                     if trust_restart {
                         let config = fs::read_to_string(home.path().join("config.toml"))?;
                         ensure!(!config.contains("trust_level"), "restart must not grant trust");
@@ -609,7 +815,9 @@ async fn daemon_startup(command: &str) -> Result<()> {
                             screen.screen().contents()
                         )
                         .replace(&*workspace_path.to_string_lossy(), "[WORKSPACE]")
-                        .replace(&*home.path().to_string_lossy(), "[LEMEX_HOME]")
+                        .replace(&*home.path().to_string_lossy(), "[CODEX_HOME]")
+                        .replace("⌃g", "^g")
+                        .replace("ctrl+g", "^g")
                         .replace("     tab/⇧tab filter", "tab/shift+tab filter");
                         let transition = transition.lines().map(str::trim_end).collect::<Vec<_>>().join("\n");
                         let snapshot = codex_utils_cargo_bin::find_resource!(
@@ -650,6 +858,49 @@ async fn daemon_startup(command: &str) -> Result<()> {
                     } else if command == "start" {
                         ensure!(text.contains("Server:Localbackgroundserver"));
                         ensure!(home.path().join("app-server-daemon/daemon.pid").exists());
+                    } else if command == "restore" {
+                        use base64::{Engine, engine::general_purpose::STANDARD};
+                        use sha2::Digest;
+                        // A provisional composer can show the model before the thread exists.
+                        let status = screen.screen().contents();
+                        let Some(id) = status.split_whitespace().find(|s| codex_protocol::ThreadId::from_string(s).is_ok()) else {
+                            continue;
+                        };
+                        ensure!(pid_file.exists());
+                        let executable = codex.to_str().context("executable is not UTF-8")?;
+                        let argv = [executable, "resume", id].map(|arg| STANDARD.encode(arg)).join(",");
+                        let cwd = STANDARD.encode(workspace_path.to_str().context("workspace path is not UTF-8")?);
+                        let restore = format!("argv={argv}:cwd={cwd}");
+                        // Renaming a draft saves it. Its pane can then restore it until /quit.
+                        for (input, action) in [("/rename saved-chat\r", restore.as_str()), ("/quit\r", "clear=1")] {
+                            writer.send(input.as_bytes().to_vec()).await?;
+                            loop {
+                                if let Some((_, tail)) = output.split_once("\x1b]7577;")
+                                    && let Some((frame, _)) = tail.split_once("\x1b\\")
+                                {
+                                    let (body, mac) = frame.rsplit_once(":mac=").context("missing MAC")?;
+                                    let digest = sha2::Sha256::digest(format!("{body}:{token}"));
+                                    ensure!(mac == format!("{digest:x}"), "invalid signature");
+                                    let (owner, time) = body.split_once(":time=").context("missing time")?;
+                                    let pid = owner.strip_prefix("pid=").context("missing PID")?.parse::<u32>()?;
+                                    ensure!(pid > 0);
+                                    #[cfg(target_os = "linux")]
+                                    if action == restore {
+                                        check_terminal_resume_procfs(pid, &codex, &workspace_path, token)?;
+                                    }
+                                    let (time, actual) = time.split_once(':').context("missing action")?;
+                                    ensure!(chrono::Utc::now().timestamp().abs_diff(time.parse::<i64>()?) <= 60);
+                                    ensure!(actual == action, "expected {action}, got {actual}");
+                                    output.clear();
+                                    break;
+                                }
+                                let bytes = stdout.recv().await.context("missing restore report")?;
+                                screen.process(&bytes);
+                                output.push_str(&String::from_utf8_lossy(&bytes));
+                            }
+                        }
+                    } else if command == "oss-custom-config" {
+                        ensure!(!pid_file.exists(), "custom provider started a daemon");
                     } else if command == "discovered" {
                         let previous_pid = existing_daemon.as_ref().context("missing original daemon PID")?;
                         ensure!(fs::read(&pid_file)? != *previous_pid, "daemon PID did not change");
@@ -679,9 +930,13 @@ async fn daemon_startup(command: &str) -> Result<()> {
             )
         })
         .await;
-        if command == "mismatch-cancel" && matches!(result, Ok(Ok(()))) {
+        if matches!(
+            command,
+            "restore" | "mismatch-cancel" | "missing-resume" | "db-recovery" | "invalid-add-dir"
+        ) && matches!(result, Ok(Ok(())))
+        {
             let status = tokio::time::timeout(Duration::from_secs(/*secs*/ 5), exit).await??;
-            ensure!(status != 0, "incompatible daemon launch must fail");
+            ensure!((status == 0) == (command == "restore"), "{command} exited with {status}");
         }
         Ok::<_, anyhow::Error>((
             session,
@@ -706,6 +961,47 @@ async fn daemon_startup(command: &str) -> Result<()> {
     let (session, result) = result?;
     session.terminate();
     result??;
+    if let Some(model) = &model {
+        let requests = core_test_support::responses::received_responses_requests(model).await;
+        let [before, after] = requests.as_slice() else {
+            anyhow::bail!(
+                "expected one model request before and after restart, got {}",
+                requests.len()
+            );
+        };
+        assert!(
+            after
+                .message_input_texts("user")
+                .iter()
+                .any(|text| text == "first prompt")
+        );
+        // A host policy can restrict --search to cached or disabled.
+        let mode = codex_core::config::ConfigBuilder::default()
+            .codex_home(home.path().to_path_buf())
+            .cli_overrides(vec![("web_search".into(), "live".into())])
+            .build()
+            .await?
+            .web_search_mode
+            .value();
+        let expected = match mode {
+            WebSearchMode::Disabled => None,
+            WebSearchMode::Cached => Some(serde_json::Value::Bool(false)),
+            WebSearchMode::Live | WebSearchMode::Indexed => Some(serde_json::Value::Bool(true)),
+        };
+        for (phase, request) in [("before restart", before), ("after restart", after)] {
+            let body = request.body_json();
+            let search = body["tools"]
+                .as_array()
+                .context("request tools")?
+                .iter()
+                .find(|tool| tool["type"] == "web_search");
+            assert_eq!(
+                search.map(|tool| &tool["external_web_access"]),
+                expected.as_ref(),
+                "{phase}"
+            );
+        }
+    }
     ensure!(
         stopped.status.success(),
         "{}",
