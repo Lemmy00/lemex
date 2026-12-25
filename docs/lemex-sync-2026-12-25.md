@@ -81,6 +81,10 @@ check passed against the relocated compiled Apple Silicon payload. Recovery
 validates all eight successful CLI/voice build artifacts and unchanged native
 inputs before rerunning all four package checks, preserving the original native
 bytes and build commit. No local Cargo invocation is needed after cache cleanup.
+GitHub subsequently cancelled a queued macOS 15 ARM installer check because a
+hosted runner could not be acquired. Installer and Apple Silicon package
+validation now use the supported standard macOS 26 ARM image; native build
+images, deployment targets and retained binaries remain unchanged.
 
 ## Release requirements and limitations
 

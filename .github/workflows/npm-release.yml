@@ -215,7 +215,9 @@ jobs:
     if: >-
       always() && !cancelled() && inputs.reuse_run_id == '' &&
       needs.check.result == 'success' && needs.security.result == 'success'
-    runs-on: ${{ matrix.runner }}
+    # Validate Apple Silicon on the current standard image. Compilation stays
+    # on the original matrix image so retained native inputs remain unchanged.
+    runs-on: ${{ matrix.target == 'aarch64-apple-darwin' && 'macos-26' || matrix.runner }}
     timeout-minutes: 240
     strategy:
       fail-fast: false

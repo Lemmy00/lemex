@@ -140,6 +140,10 @@ jobs, then reruns packaging and installed checks without recompiling. It require
 the same repository, branch and unchanged native build inputs. Helpers and runtime
 receipts retain their original build commit; packaging and checks use the current
 workflow revision. All four installed packages must pass before publication.
+If a packaging-only recovery fails, rerun its failed jobs or recover from the
+original native build run again. Apple Silicon package and installer checks use
+the current standard `macos-26` image; native compilation retains its original
+matrix image and deployment target.
 
 ## Packaging regression checks
 
