@@ -1,4 +1,4 @@
-"""Plan full builds or recover only missing, same-source native npm artifacts."""
+"""Plan native builds or recover validated same-source packages and build outputs."""
 
 import json
 import os
@@ -30,12 +30,47 @@ PLATFORMS = [
 ]
 
 
-def partial_plan(source, repository, branch, jobs, artifacts):
+def validate_recovery_source(source, repository, branch):
     if source.get("conclusion") not in {"failure", "cancelled", "timed_out"}:
         raise ValueError(
             "Recovery requires a completed unsuccessful release; reuse successful runs instead"
         )
-    revision = validate_source({**source, "conclusion": "success"}, repository, branch)
+    return validate_source({**source, "conclusion": "success"}, repository, branch)
+
+
+def raw_outputs_source(source, repository, branch, jobs, artifacts):
+    revision = validate_recovery_source(source, repository, branch)
+    expected = [
+        (kind, platform["package"])
+        for platform in PLATFORMS
+        for kind in ("binaries", "voice")
+    ]
+    found = {
+        (kind, package): [a for a in artifacts if a["name"] == f"{kind}-{package}"]
+        for kind, package in expected
+    }
+    if any(not matches for matches in found.values()):
+        return None
+    for (kind, package), matches in found.items():
+        if len(matches) != 1 or matches[0].get("expired"):
+            raise ValueError(f"Expired or ambiguous raw build artifact: {kind}-{package}")
+        matching = [
+            job
+            for job in jobs
+            if job["name"].startswith(f"{kind} (")
+            and job["name"].endswith(f", {package})")
+        ]
+        if (
+            len(matching) != 1
+            or matching[0].get("status") != "completed"
+            or matching[0].get("conclusion") != "success"
+        ):
+            raise ValueError(f"Raw artifact has no successful build job: {kind}-{package}")
+    return revision
+
+
+def partial_plan(source, repository, branch, jobs, artifacts):
+    revision = validate_recovery_source(source, repository, branch)
     retained = set()
     for platform in PLATFORMS:
         name = platform["package"]
@@ -71,6 +106,7 @@ def api(path):
 def main():
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     matrix = PLATFORMS
+    raw_run_id = ""
     run = os.environ.get("RECOVER_RUN_ID", "")
     if run:
         if os.environ.get("REUSE_RUN_ID"):
@@ -80,13 +116,17 @@ def main():
         repository = os.environ["REPOSITORY"]
         base = f"repos/{repository}/actions/runs/{run}"
         source = api(base)
-        revision, matrix = partial_plan(
-            source,
-            repository,
-            os.environ["REF_NAME"],
-            api(base + "/jobs?per_page=100")["jobs"],
-            api(base + "/artifacts?per_page=100")["artifacts"],
+        jobs = api(base + "/jobs?per_page=100")["jobs"]
+        artifacts = api(base + "/artifacts?per_page=100")["artifacts"]
+        revision = raw_outputs_source(
+            source, repository, os.environ["REF_NAME"], jobs, artifacts
         )
+        if revision is None:
+            revision, matrix = partial_plan(
+                source, repository, os.environ["REF_NAME"], jobs, artifacts
+            )
+        else:
+            raw_run_id = run
         if subprocess.run(
             ["git", "cat-file", "-e", f"{revision}^{{commit}}"],
             stdout=subprocess.DEVNULL,
@@ -101,11 +141,13 @@ def main():
         )
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
         output.write(f"source_commit={revision}\n")
+        output.write(f"raw_run_id={raw_run_id}\n")
         output.write(
             "matrix=" + json.dumps({"include": matrix}, separators=(",", ":")) + "\n"
         )
     print(
-        f"Build source: {revision}; platforms to build: {[p['package'] for p in matrix]}"
+        f"Build source: {revision}; platforms to package: {[p['package'] for p in matrix]}; "
+        f"retained raw outputs: {raw_run_id or 'none'}"
     )
 
 

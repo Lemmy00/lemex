@@ -8,6 +8,7 @@ from pathlib import Path
 import select
 import struct
 import subprocess
+import tempfile
 import time
 
 
@@ -40,6 +41,17 @@ def verify(package: Path) -> None:
             "GST_REGISTRY_FORK": "no",
         }
     )
+    # The helper requires exclusive voice ownership before transport startup,
+    # matching the installed application's control sequence.
+    with tempfile.TemporaryDirectory(prefix="lemex-voice-smoke-") as directory:
+        _verify_helper(package, helper, env, commit, Path(directory) / "voice.lock")
+    print(
+        f"Verified installed voice runtime and audio offer ({manifest['voiceTarget']}, {commit})",
+        flush=True,
+    )
+
+
+def _verify_helper(package, helper, env, commit, lock_path):
     process = subprocess.Popen(
         [str(helper)],
         cwd=package,
@@ -82,6 +94,14 @@ def verify(package: Path) -> None:
     try:
         exchange({"type": "hello", "protocol": 1, "buildCommit": commit}, "ready")
         exchange({"type": "initializeRuntime"}, "runtimeReady")
+        exchange(
+            {
+                "type": "claimVoice",
+                # Match the Unix OsString representation used by the Rust client.
+                "lockPath": {"Unix": list(os.fsencode(lock_path))},
+            },
+            "voiceClaimed",
+        )
         # This checks the real WebRTC/Opus transport without a backend request,
         # retained audio, or CI microphone access. Never print SDP credentials.
         offer = exchange({"type": "startTransport"}, "offer")
@@ -96,10 +116,6 @@ def verify(package: Path) -> None:
             process.wait(timeout=10)
         process.stdin.close()
         process.stdout.close()
-    print(
-        f"Verified installed voice runtime and audio offer ({manifest['voiceTarget']}, {commit})",
-        flush=True,
-    )
 
 
 if __name__ == "__main__":

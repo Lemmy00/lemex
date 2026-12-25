@@ -22,15 +22,25 @@ import json, os, struct, sys
 if sys.argv[1:]:
     print("a" * 40)
     sys.exit(0)
+claimed = False
 while True:
     size, = struct.unpack(">I", sys.stdin.buffer.read(4))
     request = json.loads(sys.stdin.buffer.read(size))
     kind = request["type"]
     if kind == "initializeRuntime" and {fail!r}:
         sys.exit(42)
+    if kind == "claimVoice":
+        assert not claimed
+        lock_path = os.fsdecode(bytes(request["lockPath"]["Unix"]))
+        assert os.path.isabs(lock_path)
+        assert os.path.isdir(os.path.dirname(lock_path))
+        claimed = True
+    if kind == "startTransport":
+        assert claimed, "transport requires exclusive voice ownership"
     assert os.environ["GST_PLUGIN_SYSTEM_PATH"] == ""
     response = {{"type": {{"hello": "ready", "initializeRuntime": "runtimeReady",
-                         "startTransport": "offer", "close": "closed"}}[kind]}}
+                         "claimVoice": "voiceClaimed", "startTransport": "offer",
+                         "close": "closed"}}[kind]}}
     if kind == "startTransport": response["sdp"] = "m=audio fixture"
     payload = json.dumps(response).encode()
     sys.stdout.buffer.write(struct.pack(">I", len(payload)) + payload)

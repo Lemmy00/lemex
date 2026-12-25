@@ -134,6 +134,13 @@ check. Jobs have a four-hour ceiling to accommodate cold Intel Mac builds; the
 ceiling is not an expected duration. Successful native packages are retained
 when another platform fails, so recovery does not rebuild completed platforms.
 
+If all four CLI and voice builds succeeded but packaging or installed checks
+failed, recovery validates all eight retained build artifacts and their successful
+jobs, then reruns packaging and installed checks without recompiling. It requires
+the same repository, branch and unchanged native build inputs. Helpers and runtime
+receipts retain their original build commit; packaging and checks use the current
+workflow revision. All four installed packages must pass before publication.
+
 ## Packaging regression checks
 
 ```sh

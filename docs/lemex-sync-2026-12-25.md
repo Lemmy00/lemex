@@ -73,6 +73,15 @@ CI now builds the executable, tests chat restart and interactive startup, and
 checks the SDK's local transport adapters. These checks are required on main
 before publication.
 
+The first native installation checks caught a stale voice smoke handshake:
+upstream now requires exclusive voice ownership before transport startup. The
+application already claims that lock; the smoke check now does too, using the
+protocol's native path encoding and a private temporary lock. The corrected
+check passed against the relocated compiled Apple Silicon payload. Recovery
+validates all eight successful CLI/voice build artifacts and unchanged native
+inputs before rerunning all four package checks, preserving the original native
+bytes and build commit. No local Cargo invocation is needed after cache cleanup.
+
 ## Release requirements and limitations
 
 Publication is a separate required gate, not established by the local checks
